@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+// 收码接口的时间常常只精确到秒，时钟也可能略有偏差，比较时留一点余量，避免丢掉刚发出的验证码。
+const REQUEST_TIME_TOLERANCE_MS = 2_000;
 const OTP_PATTERN = /(?:^|\D)(\d{6})(?!\d)/g;
 const CONTENT_KEY_PATTERN = /(?:body|content|text|html|message|subject|snippet|preview|payload|data|mail)/i;
 const CODE_KEY_PATTERN = /(?:code|otp|verification|verify|验证码|校验码)/i;
@@ -54,8 +56,9 @@ export async function fetchMailboxOtpCandidates(url, options = {}) {
 }
 
 export function filterMailboxOtpCandidatesByRequestTime(candidates, requestedAt) {
-  const cutoff = Number(requestedAt);
-  if (!Number.isFinite(cutoff) || cutoff <= 0) return candidates;
+  const requestTime = typeof requestedAt === "string" ? Date.parse(requestedAt) : Number(requestedAt);
+  if (!Number.isFinite(requestTime) || requestTime <= 0) return candidates;
+  const cutoff = requestTime - REQUEST_TIME_TOLERANCE_MS;
   return candidates.filter((candidate) => !candidate.receivedAt || candidate.receivedAt >= cutoff);
 }
 

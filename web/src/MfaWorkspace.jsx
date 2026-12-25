@@ -14,6 +14,7 @@ import {
   FileText,
   Filter,
   KeyRound,
+  Link2,
   ListPlus,
   LoaderCircle,
   Lock,
@@ -78,6 +79,7 @@ export default function MfaWorkspace({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [totpSecret, setTotpSecret] = useState("");
+  const [mailApiUrl, setMailApiUrl] = useState("");
   const [logoutAllAfterReset, setLogoutAllAfterReset] = useState(readLogoutAllSetting);
   const [busyMode, setBusyMode] = useState("");
 
@@ -323,6 +325,7 @@ export default function MfaWorkspace({
         email: email.trim(),
         password,
         ...(totpSecret.trim() ? { totpSecret: totpSecret.trim() } : {}),
+        ...(mailApiUrl.trim() ? { mailApiUrl: mailApiUrl.trim() } : {}),
         proxyUrl: accountProxyUrl.trim(),
         action: actionMode,
         logoutAll: actionMode === "reset_2fa" ? logoutAllAfterReset : false,
@@ -336,6 +339,7 @@ export default function MfaWorkspace({
       setEmail("");
       setPassword("");
       setTotpSecret("");
+      setMailApiUrl("");
       setError("");
       onToast?.(`已加入并启动 2FA 重设：${data.job.email}${logoutAllAfterReset ? "（完成后退出全设备）" : ""}`);
     } catch (requestError) {
@@ -840,6 +844,19 @@ export default function MfaWorkspace({
                 aria-label="原 2FA 密钥"
               />
             </div>
+            <div className="email-field">
+              <Link2 size={15} aria-hidden="true" />
+              <input
+                type="url"
+                value={mailApiUrl}
+                onChange={(event) => setMailApiUrl(event.target.value)}
+                placeholder="收码地址（可选）"
+                autoComplete="off"
+                spellCheck="false"
+                aria-label="收码地址"
+                title="填写后，需要邮箱验证码时会自动从这个地址获取"
+              />
+            </div>
             <button className="primary-button add-submit-button" type="submit" disabled={!token || Boolean(busyMode)}>
               {busyMode === "reset_2fa" ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}
               重设 2FA
@@ -1191,7 +1208,7 @@ export default function MfaWorkspace({
               </button>
             </div>
             <label className="batch-label" htmlFor="mfa-batch-input">
-              每行一个账号，格式：<code>邮箱----密码----原2FA密钥</code>（未开 2FA 填 <code>邮箱----密码</code>）
+              每行一个账号，格式：<code>邮箱----密码----原2FA密钥----收码地址</code>（未开 2FA 填 <code>邮箱----密码</code>）。收码地址可不填，填写后会自动获取邮箱验证码
             </label>
             <textarea
               id="mfa-batch-input"
@@ -1202,7 +1219,7 @@ export default function MfaWorkspace({
                   event.currentTarget.form?.requestSubmit();
                 }
               }}
-              placeholder={"name@example.com----账号密码----OLDTOTPSECRETBASE32\nname2@example.com----账号密码"}
+              placeholder={"name@example.com----账号密码----OLDTOTPSECRETBASE32----http://mail.example/getcode?id=name@example.com\nname2@example.com----账号密码----OLDTOTPSECRETBASE32\nname3@example.com----账号密码"}
               spellCheck="false"
               autoFocus
             />
@@ -1452,6 +1469,11 @@ function MfaWorkspaceRow({
             <CopyableEmail email={job.email} onToast={onToast} />
             <div className="account-meta-row">
               <span className="mono-id">#{job.id.slice(0, 8)}</span>
+              {job.autoEmailOtp && (
+                <span className="mail-mode" title="需要邮箱验证码时，自动从收码地址获取">
+                  <Mail size={10} />自动收码
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -1499,6 +1521,7 @@ function MfaWorkspaceRow({
         {job.passwordAddedAt && (
           <div className="mfa-success-line"><Check size={12} />已于 {formatDateTime(job.passwordAddedAt)} 添加随机强密码</div>
         )}
+        {job.status === "email_otp" && job.mailApiError && <div className="row-error">自动收码：{job.mailApiError}</div>}
         {job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
         {job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
         {!job.totpSetupError && !job.passwordAddError && job.lastError && (

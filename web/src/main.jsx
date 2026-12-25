@@ -18,6 +18,7 @@ import {
   FileText,
   Filter,
   Globe2,
+  Link2,
   KeyRound,
   ListPlus,
   LoaderCircle,
@@ -81,6 +82,7 @@ function App() {
   const [loginPassword, setLoginPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loginTotpSecret, setLoginTotpSecret] = useState("");
+  const [loginMailApiUrl, setLoginMailApiUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchText, setBatchText] = useState("");
@@ -876,6 +878,7 @@ function App() {
       };
       if (loginPassword.trim()) payload.password = loginPassword;
       if (loginTotpSecret.trim()) payload.totpSecret = loginTotpSecret.trim();
+      if (loginMailApiUrl.trim()) payload.mailApiUrl = loginMailApiUrl.trim();
       const data = await apiFetch(token, "/api/jobs", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -885,6 +888,7 @@ function App() {
       setEmail("");
       setLoginPassword("");
       setLoginTotpSecret("");
+      setLoginMailApiUrl("");
       setError("");
       pushToast(data.created ? `已创建任务：${data.job.email}` : `已更新账号凭据：${data.job.email}`);
     } catch (requestError) {
@@ -1481,6 +1485,19 @@ function App() {
                       aria-label="2FA 密钥"
                     />
                   </div>
+                  <div className="email-field">
+                    <Link2 size={15} aria-hidden="true" />
+                    <input
+                      type="url"
+                      value={loginMailApiUrl}
+                      onChange={(event) => setLoginMailApiUrl(event.target.value)}
+                      placeholder="收码地址（可选）"
+                      autoComplete="off"
+                      spellCheck="false"
+                      aria-label="收码地址"
+                      title="填写后，需要邮箱验证码时会自动从这个地址获取"
+                    />
+                  </div>
                   <button className="secondary-button add-submit-button" type="submit" disabled={!token || busy}>
                     {busy ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />}
                     单条添加
@@ -1749,7 +1766,7 @@ function App() {
               </button>
             </div>
             <label className="batch-label" htmlFor="batch-input">
-              每行一个账号，默认格式：<code>邮箱----密码----2FA密钥</code>；无密码账号仅填邮箱
+              每行一个账号，格式：<code>邮箱----密码----2FA密钥----收码地址</code>。收码地址可不填，填写后会自动获取邮箱验证码；无密码账号仅填邮箱
             </label>
             <textarea
               id="batch-input"
@@ -1760,7 +1777,7 @@ function App() {
                   event.currentTarget.form?.requestSubmit();
                 }
               }}
-              placeholder={"name@example.com----账号密码----JBSWY3DPEHPK3PXP\nname2@example.com----账号密码\nname3@example.com"}
+              placeholder={"name@example.com----账号密码----JBSWY3DPEHPK3PXP----http://mail.example/getcode?id=name@example.com\nname2@example.com----账号密码----JBSWY3DPEHPK3PXP\nname3@example.com----账号密码\nname4@example.com"}
               spellCheck="false"
               autoFocus
             />
@@ -2493,6 +2510,11 @@ function AuthJobRow({
             <div className="account-meta-row">
               <span className="mono-id">{shortId(job.id)}</span>
               <LoginMethodBadge job={job} />
+              {job.autoEmailOtp && (
+                <span className="mail-mode" title="需要邮箱验证码时，自动从收码地址获取">
+                  <Mail size={10} />自动收码
+                </span>
+              )}
               <PlanTypeBadge job={job} />
               {job.sub2apiProxyLabel && (
                 <span className="proxy-ip-pill" title={`登录与 Sub2API 共用代理 #${job.sub2apiProxyId}`}>
@@ -2509,6 +2531,7 @@ function AuthJobRow({
         <div className="prompt-line">{job.prompt}</div>
         {running && <div className="row-progress-rail" aria-hidden="true"><i /></div>}
         {job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}
+        {job.status === "email_otp" && job.mailApiError && <div className="row-error">自动收码：{job.mailApiError}</div>}
         {job.autoUploadStatus === "failed" && job.autoUploadError && (
           <div className="row-error">自动上传失败：{extractResponseMessage(job.autoUploadError)}</div>
         )}

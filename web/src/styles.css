@@ -609,7 +609,7 @@ button { letter-spacing: 0; }
 .add-form { display: flex; flex-direction: column; gap: 10px; }
 .add-form-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1.1fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr) auto;
   gap: 10px;
   align-items: center;
 }
@@ -2211,7 +2211,7 @@ body.modal-open {
   border-top: 1px solid var(--line-soft);
 }
 .mfa-add-form-grid {
-  grid-template-columns: minmax(180px, 1.25fr) minmax(160px, 1fr) minmax(170px, 1.05fr) auto;
+  grid-template-columns: minmax(180px, 1.2fr) minmax(160px, 1fr) minmax(160px, 1fr) minmax(160px, 1fr) auto;
 }
 .mfa-submit-group {
   display: flex;
@@ -2412,6 +2412,7 @@ body.modal-open {
 @media (max-width: 1120px) {
   .config-strip { grid-template-columns: 1fr; }
   .add-form-grid, .mfa-add-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .add-form-grid .add-submit-button { grid-column: 1 / -1; }
   .mfa-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 

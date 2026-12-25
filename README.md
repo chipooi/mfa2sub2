@@ -147,6 +147,7 @@ Python 辅助进程默认使用 `python3`（macOS/Linux）或 `python`/`py -3`�
 邮箱----密码----2FA身份验证密钥
 邮箱----密码----邮件接收API
 邮箱----密码----邮件接收API----2FA身份验证密钥
+邮箱----密码----2FA身份验证密钥----邮件接收API
 邮箱----邮箱收码接口----2FA身份验证密钥
 邮箱--------2FA身份验证密钥
 ```
@@ -158,10 +159,12 @@ name@example.com
 name2@example.com----https://mail.example/messages/account-token
 name3@example.com----账号密码----JBSWY3DPEHPK3PXP
 name4@example.com----账号密码----https://mail.example/messages/name4
-name5@example.com----账号密码----https://mail.example/messages/name5----JBSWY3DPEHPK3PXP
+name5@example.com----账号密码----JBSWY3DPEHPK3PXP----http://mail.example/getcode?id=name5@example.com
 name6@example.com----https://mail.example/messages/account-token----JBSWY3DPEHPK3PXP
 name7@example.com--------JBSWY3DPEHPK3PXP
 ```
+
+邮件接收 API（收码地址）可以不填。填写后，登录需要邮箱验证码时会自动从这个地址获取并提交，列表中会显示“自动收码”；10 分钟内没有收到新验证码时改为手动输入。单条添加和“MFA 与密码修改”页同样支持。重复导入已有账号时，没写收码地址会保留原来的地址，写了则替换。
 
 也可使用 `|`、Tab（制表符）、`::`、逗号、分号或连续空格分隔，例如：
 

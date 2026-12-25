@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -203,6 +204,37 @@ try {
     body: JSON.stringify({ ids: [extraEmailId] }),
   });
 
+  // 导入时带收码地址：自动取码完成，不停下来等人填，也不误用更早那封。
+  const mailCodeMock = createMailCodeMock();
+  const mailServer = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(mailCodeMock(new URL(req.url, "http://127.0.0.1").searchParams.get("id"))));
+  });
+  await new Promise((resolve) => mailServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const autoMailBatch = await apiJson(token, "/api/mfa/jobs/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        text: `mfa-extra-email@example.com----MfaPass321!----${oldSecret}----http://127.0.0.1:${mailServer.address().port}/getcode?id=mfa-extra-email@example.com`,
+        action: "reset_2fa",
+      }),
+    });
+    const autoMailId = autoMailBatch.jobs[0].id;
+    assert.equal(autoMailBatch.jobs[0].autoEmailOtp, true);
+    const autoMailJob = await waitForCondition(async () => {
+      const page = await apiJson(token, "/api/mfa/jobs?page=1");
+      const job = page.jobs.find((item) => item.id === autoMailId);
+      return ["completed", "failed"].includes(job?.status) ? job : null;
+    });
+    assert.equal(autoMailJob.status, "completed", autoMailJob.lastError || autoMailJob.totpSetupError || "");
+    await apiJson(token, "/api/mfa/jobs/delete-batch", {
+      method: "POST",
+      body: JSON.stringify({ ids: [autoMailId] }),
+    });
+  } finally {
+    await new Promise((resolve) => mailServer.close(resolve));
+  }
+
   // Cross-page failed filter + one-click delete-failed test:
   // Create 2 failing accounts first, then 21 newer idle accounts so the 2 failed accounts sit on Page 2.
   const failedBatch = await apiJson(token, "/api/mfa/jobs/batch", {
@@ -321,4 +353,16 @@ function findAvailablePort() {
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 模拟只返回最新一封的收码接口：登录前没有验证码，登录后先出现更早那封，再出现真正需要的一封。
+function createMailCodeMock() {
+  const requests = new Map();
+  return (id) => {
+    const count = (requests.get(id) || 0) + 1;
+    requests.set(id, count);
+    if (count === 1) return { code: "no_code", message: "暂未收到验证码", retryable: true, success: false };
+    const receivedAt = new Date(count === 2 ? Date.now() - 60_000 : Date.now()).toISOString().replace(/\.\d+Z$/, "+00:00");
+    return { code: count === 2 ? "999999" : "123456", email: id, message_id: String(1_000_000 + count), received_at: receivedAt, success: true };
+  };
 }

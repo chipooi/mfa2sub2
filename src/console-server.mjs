@@ -328,6 +328,10 @@ async function handleApi(req, res, requestUrl) {
       sendJson(res, 400, { error: "Please enter a valid email address" });
       return;
     }
+    if (String(body.mailApiUrl || "").trim() && !validateMailApiUrl(body.mailApiUrl)) {
+      sendJson(res, 400, { error: "收码地址必须是有效的 HTTP 或 HTTPS 地址" });
+      return;
+    }
     const hasCredentialUpdate = ["password", "mailApiUrl", "mailRequestBody", "totpSecret"].some((key) => Object.hasOwn(body, key));
     const credentials = normalizeLoginCredentials(body);
     const hasProxyUpdate = Object.hasOwn(body, "proxyUrl");
@@ -5809,6 +5813,11 @@ async function updateJobCredentials(job, credentials, options = {}) {
         totpSecret: job.totpSecret,
       })
     : normalizeLoginCredentials(credentials);
+  // 收码地址是选填项，重复导入时没写就保留原来的。
+  if (!normalized.mailApiUrl) {
+    normalized.mailApiUrl = job.mailApiUrl;
+    normalized.mailRequestBody = job.mailRequestBody;
+  }
   const nextProxyUrl = options.hasProxyUpdate ? normalizeProxyUrl(options.proxyUrl) : job.proxyUrl;
   const changed = job.loginMode !== normalized.loginMode
     || job.mailApiUrl !== normalized.mailApiUrl

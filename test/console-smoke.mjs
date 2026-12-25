@@ -18,6 +18,7 @@ const sub2apiPort = await findAvailablePort();
 const sub2apiUrl = `http://127.0.0.1:${sub2apiPort}`;
 let uploadedAccounts = [];
 const uploadedAccountsByEmail = new Map();
+const mailCodeMock = createMailCodeMock();
 let remoteErrorAccounts = [];
 const accountSearchFailures = new Map();
 let mockSub2ApiProxies = [
@@ -34,6 +35,11 @@ const scheduledRemoteAccounts = new Map();
 const clearRemoteCounts = new Map();
 const failClearOnce = new Set();
 const sub2api = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url?.startsWith("/mail/getcode?")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(mailCodeMock(new URL(req.url, sub2apiUrl).searchParams.get("id"))));
+    return;
+  }
   if (req.headers["x-api-key"] !== "test-admin-key") {
     res.writeHead(401, { "content-type": "application/json" });
     res.end(JSON.stringify({ message: "invalid admin key" }));
@@ -468,6 +474,47 @@ try {
     body: JSON.stringify({ ids: [extraEmailJobId] }),
   });
   assert.equal(deleteExtraEmailResponse.status, 200, await deleteExtraEmailResponse.text());
+
+  // 导入时带收码地址：同样的验证码步骤要自动完成，不能停下来等人填，也不能误用更早那封。
+  const mailCodeUrl = `${sub2apiUrl}/mail/getcode?id=extra-email-console@example.com`;
+  const invalidMailUrlResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: "extra-email-console@example.com", password: "saved-test-password", mailApiUrl: "mail.example" }),
+  });
+  assert.equal(invalidMailUrlResponse.status, 400);
+  assert.match((await invalidMailUrlResponse.json()).error, /收码地址必须是有效的/);
+  const autoMailResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ text: `extra-email-console@example.com----saved-test-password----JBSWY3DPEHPK3PXP----${mailCodeUrl}` }),
+  });
+  const autoMailText = await autoMailResponse.text();
+  assert.equal(autoMailResponse.status, 201, autoMailText);
+  const autoMailJobId = JSON.parse(autoMailText).jobs[0].id;
+  assert.equal(JSON.parse(autoMailText).jobs[0].autoEmailOtp, true);
+  const autoMailDone = await waitForJob(headers, autoMailJobId, (value) => value.status === "completed");
+  assert.equal(autoMailDone.autoRepairEligible, true);
+  assert.match(autoMailDone.autoRepairEligibilityReason, /全自动完成/);
+  const autoMailLogs = (await (await fetch(`${baseUrl}/api/jobs/${autoMailJobId}/logs`, { headers })).json()).logs;
+  assert.match(autoMailLogs, /已从收码接口自动取得新验证码并提交/);
+  assert.equal(autoMailLogs.includes("/mail/getcode"), false, "日志不应包含收码地址");
+  const reimportWithoutMailUrl = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ text: "extra-email-console@example.com----changed-test-password----JBSWY3DPEHPK3PXP" }),
+  });
+  const reimportWithoutMailText = await reimportWithoutMailUrl.text();
+  assert.equal(reimportWithoutMailUrl.status, 201, reimportWithoutMailText);
+  const reimportedMailJob = JSON.parse(reimportWithoutMailText).jobs[0];
+  assert.deepEqual([reimportedMailJob.id, reimportedMailJob.autoEmailOtp], [autoMailJobId, true], "没写收码地址时应保留原来的");
+  assert.equal(reimportedMailJob.status, "completed", "更新已完成账号的资料不应重新登录");
+  const deleteAutoMailResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [autoMailJobId] }),
+  });
+  assert.equal(deleteAutoMailResponse.status, 200, await deleteAutoMailResponse.text());
 
   const phoneFallbackResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -2139,15 +2186,17 @@ function poolProxy(id, host) {
 // 任务超过一页（20 条）时传入 email，按邮箱查询，避免目标落在后面的页。
 async function waitForJob(headers, jobId, predicate, email = "") {
   const deadline = Date.now() + 10_000;
+  let job = null;
   while (Date.now() < deadline) {
     const response = await fetch(`${baseUrl}/api/jobs?search=${encodeURIComponent(email)}`, { headers });
     assert.equal(response.status, 200);
     const page = await response.json();
-    const job = page.jobs.find((item) => item.id === jobId);
+    job = page.jobs.find((item) => item.id === jobId) || null;
     if (job && predicate(job)) return job;
     await delay(100);
   }
-  throw new Error(`job ${jobId} did not reach the expected state`);
+  const state = job && { status: job.status, prompt: job.prompt, attempt: job.attempt, mailStatus: job.mailStatus, mailApiError: job.mailApiError, lastError: job.lastError };
+  throw new Error(`job ${jobId} did not reach the expected state: ${JSON.stringify(state)}`);
 }
 
 async function submitEmailOtp(headers, jobId) {
@@ -2190,4 +2239,16 @@ function delay(ms) {
 
 function isRunning(processHandle) {
   return processHandle.exitCode === null && processHandle.signalCode === null;
+}
+
+// 模拟只返回最新一封的收码接口：登录前没有验证码，登录后先出现更早那封，再出现真正需要的一封。
+function createMailCodeMock() {
+  const requests = new Map();
+  return (id) => {
+    const count = (requests.get(id) || 0) + 1;
+    requests.set(id, count);
+    if (count === 1) return { code: "no_code", message: "暂未收到验证码", retryable: true, success: false };
+    const receivedAt = new Date(count === 2 ? Date.now() - 60_000 : Date.now()).toISOString().replace(/\.\d+Z$/, "+00:00");
+    return { code: count === 2 ? "999999" : "123456", email: id, message_id: String(1_000_000 + count), received_at: receivedAt, success: true };
+  };
 }

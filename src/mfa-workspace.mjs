@@ -1444,6 +1444,9 @@ export function createMfaWorkspace(deps) {
       const body = await readJson(req);
       const email = String(body.email || "").trim();
       if (!isEmail(email)) throw httpError(400, "请输入有效的邮箱地址");
+      if (String(body.mailApiUrl || "").trim() && !validateMailApiUrl(body.mailApiUrl)) {
+        throw httpError(400, "收码地址必须是有效的 HTTP 或 HTTPS 地址");
+      }
       const result = await withEmailLock(email, () => createOrUpdateAccount(email, body, {
         ...(Object.hasOwn(body, "proxyUrl") ? { proxyUrl: body.proxyUrl } : {}),
         action: body.action || "reset_2fa",

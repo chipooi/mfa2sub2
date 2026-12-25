@@ -176,6 +176,38 @@ assert.deepEqual(
   [],
 );
 
+// 只返回最新一封的收码接口：没有验证码时返回 no_code，时间只精确到秒。
+assert.deepEqual(
+  extractMailboxOtpCandidates('{"code":"no_code","message":"暂未收到验证码","retryable":true,"success":false}'),
+  [],
+);
+const latestCodeCandidates = extractMailboxOtpCandidates(JSON.stringify({
+  code: "048213",
+  confidence: 99,
+  email: "name.11@example.com",
+  matched_rule: "验证码关键词附近的6位数字",
+  message_id: "1234567",
+  received_at: "2026-08-21T07:03:13+00:00",
+  source: "html_visible_text",
+  subject: "你的临时 ChatGPT 登录代码",
+  success: true,
+}));
+assert.deepEqual(
+  latestCodeCandidates.map(({ code, receivedAt }) => [code, receivedAt]),
+  [["048213", Date.parse("2026-08-21T07:03:13Z")]],
+);
+assert.equal(
+  filterMailboxOtpCandidatesByRequestTime(latestCodeCandidates, Date.parse("2026-08-21T07:03:13.900Z")).length,
+  1,
+  "同一秒内收到的验证码不能当成旧的",
+);
+assert.equal(filterMailboxOtpCandidatesByRequestTime(latestCodeCandidates, "2026-08-21T07:03:12.000Z").length, 1);
+assert.equal(
+  filterMailboxOtpCandidatesByRequestTime(latestCodeCandidates, "2026-08-21T07:03:30.000Z").length,
+  0,
+  "文本格式的请求时间也要能过滤旧验证码",
+);
+
 let mailboxRequestOptions;
 const configuredMailboxCandidates = await fetchMailboxOtpCandidates("https://mail.example/messages", {
   request: {
