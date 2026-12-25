@@ -2856,6 +2856,7 @@ function formatMonitorResult(result) {
   if (result.started) parts.push(`已启动自动修复 ${result.started} 条`);
   if (result.updated) parts.push(`已更新 ${result.updated} 条`);
   if (result.blocked) parts.push(`永久跳过 ${result.blocked} 条`);
+  if (result.freePlan) parts.push(`跳过 free 账号 ${result.freePlan} 条`);
   if (result.ineligible) parts.push(`需人工 ${result.ineligible} 条`);
   if (result.missingTask) parts.push(`本地无任务 ${result.missingTask} 条`);
   if (result.busy) parts.push(`正在运行 ${result.busy} 条`);

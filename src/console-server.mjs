@@ -3232,6 +3232,7 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
       missingTask: 0,
       ineligible: 0,
       blocked: 0,
+      freePlan: 0,
       busy: 0,
       cooldown: 0,
       outsideGroups: 0,
@@ -3281,6 +3282,10 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
               }
               if (isActive(job.status) || job.autoRepairOperation) {
                 summary.busy += accounts.length;
+                return;
+              }
+              if (isConfirmedFreePlan(job)) {
+                summary.freePlan += accounts.length;
                 return;
               }
               if (isAutoRepairCoolingDown(job)) {
@@ -4294,6 +4299,12 @@ async function readExportedAccountPlanType(outputPath) {
 
 function isFreePlanType(planType) {
   return String(planType || "").trim().toLowerCase() === "free";
+}
+
+// 已用完自动重登机会仍是 free 的账号，巡检不再登录；手动重新登录会重新计数。
+function isConfirmedFreePlan(job) {
+  return isFreePlanType(job.planType)
+    && (Number(job.freePlanReloginCount || 0) >= MAX_FREE_PLAN_RELOGINS || isFreePlanReloginWindowExpired(job));
 }
 
 function isFreePlanReloginWindowExpired(job, nowMs = Date.now()) {

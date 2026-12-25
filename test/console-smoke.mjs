@@ -1720,6 +1720,51 @@ try {
   }
   for (const id of [96, 97, 98, 99]) assert.equal(updatedRemoteAccounts.has(id), false, `不应改动账号 #${id}`);
 
+  // 已确认是 free 的账号不再由巡检登录，手动重新登录仍可用。
+  const monitorFreeResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: "always-free@example.com", password: "saved-test-password" }),
+  });
+  const monitorFreeText = await monitorFreeResponse.text();
+  assert.equal(monitorFreeResponse.status, 201, monitorFreeText);
+  const monitorFreeJobId = JSON.parse(monitorFreeText).job.id;
+  const confirmedFreeJob = await waitForJob(headers, monitorFreeJobId, (value) => (
+    value.status === "completed" && value.freePlanReloginCount === 3
+  ));
+  remoteErrorAccounts = [{
+    id: 90,
+    name: "oauth---always-free@example.com",
+    platform: "openai",
+    type: "oauth",
+    status: "error",
+    error_message: "token expired",
+    credentials: { email: "always-free@example.com" },
+    group_ids: [7],
+  }];
+  const checkFreeAccountSkipped = async (expectedAttempt) => {
+    const response = await fetch(`${baseUrl}/api/sub2api/monitor/check`, { method: "POST", headers });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const { result } = JSON.parse(text);
+    assert.deepEqual([result.checked, result.freePlan, result.started], [1, 1, 0], "巡检应跳过已确认的 free 账号");
+    const job = await waitForJob(headers, monitorFreeJobId, (value) => value.status === "completed");
+    assert.equal(job.attempt, expectedAttempt, "巡检不应再登录 free 账号");
+  };
+  await checkFreeAccountSkipped(confirmedFreeJob.attempt);
+  const manualFreeRelogin = await fetch(`${baseUrl}/api/jobs/${monitorFreeJobId}/relogin`, { method: "POST", headers, body: "{}" });
+  assert.equal(manualFreeRelogin.status, 200, await manualFreeRelogin.text());
+  await waitForJob(headers, monitorFreeJobId, (value) => (
+    value.status === "completed" && value.attempt === confirmedFreeJob.attempt + 4 && value.freePlanReloginCount === 3
+  ));
+  await checkFreeAccountSkipped(confirmedFreeJob.attempt + 4);
+  const deleteMonitorFreeResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [monitorFreeJobId] }),
+  });
+  assert.equal(deleteMonitorFreeResponse.status, 200, await deleteMonitorFreeResponse.text());
+
   const bannedCreateResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
     headers,
