@@ -48,6 +48,7 @@ const SUB2API_PROXY_CURSOR_FILENAME = "sub2api-proxy-cursor.json";
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
 const MAX_FREE_PLAN_RELOGINS = 3;
+const MANUAL_EMAIL_OTP_REASON = "邮箱验证码由用户手动输入";
 const FREE_PLAN_RELOGIN_WINDOW_MS = readDurationEnv("FREE_PLAN_RELOGIN_WINDOW_MS", 5 * 60 * 60_000, 0);
 const MAIL_POLL_INTERVAL_MS = 2_500;
 const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
@@ -3511,16 +3512,25 @@ function isAutoRepairCoolingDown(job) {
   return Date.now() - new Date(job.autoRepairLastAttemptAt).getTime() < SUB2API_AUTO_REPAIR_COOLDOWN_MS;
 }
 
+// 上次只有邮箱验证码是手动填的：密码和 2FA 仍能自动通过，再要验证码时任务会停下来显示输入框。
+function canReloginWithManualEmailOtp(job) {
+  return !job.lastAuthAutomated && job.lastAuthAutomationReason === MANUAL_EMAIL_OTP_REASON && Boolean(job.password);
+}
+
 function getAutoRepairEligibility(job) {
   if (job.autoRepairBlocked) return { eligible: false, reason: "账号已确认封禁、删除或永久停用" };
-  if (!job.lastAuthAutomated) return { eligible: false, reason: job.lastAuthAutomationReason || "上次授权不是全自动完成" };
+  const manualEmailOtp = canReloginWithManualEmailOtp(job);
+  if (!job.lastAuthAutomated && !manualEmailOtp) return { eligible: false, reason: job.lastAuthAutomationReason || "上次授权不是全自动完成" };
   const requirements = job.lastAuthRequirements || {};
   if (requirements.password && !job.password) return { eligible: false, reason: "已保存的密码无法读取" };
-  if (requirements.emailOtp && !job.mailApiUrl) return { eligible: false, reason: "缺少可自动收取邮箱验证码的 API" };
+  if (requirements.emailOtp && !job.mailApiUrl && !manualEmailOtp) return { eligible: false, reason: "缺少可自动收取邮箱验证码的 API" };
   if (requirements.mfa && !job.totpSecret) return { eligible: false, reason: "已保存的 2FA 密钥无法读取" };
   if (!job.password && !job.mailApiUrl) return { eligible: false, reason: "缺少可自动登录的密码或邮件收码 API" };
   if (job.hasTotpCredential && !job.totpSecret) return { eligible: false, reason: "2FA 密钥在当前系统上无法恢复" };
-  return { eligible: true, reason: "上次完整登录全自动完成，所需资料仍可用" };
+  return {
+    eligible: true,
+    reason: manualEmailOtp ? "密码和 2FA 可自动完成，需要邮箱验证码时等待用户填写" : "上次完整登录全自动完成，所需资料仍可用",
+  };
 }
 
 function finishSub2ApiAutoRepairSuccess(job) {
@@ -4640,7 +4650,9 @@ function completeAuthorizationAutomationAttempt(job) {
   job.authAutomationAttempt = null;
   appendJobLog(job, job.lastAuthAutomated
     ? "[automation] 本次完整登录已记录为可自动修复。\n"
-    : `[automation] 本次完整登录不可自动修复：${job.lastAuthAutomationReason}。\n`);
+    : canReloginWithManualEmailOtp(job)
+      ? "[automation] 本次邮箱验证码由用户填写。账号失效后仍会自动重登，需要验证码时会等待填写。\n"
+      : `[automation] 本次完整登录不可自动修复：${job.lastAuthAutomationReason}。\n`);
 }
 
 function clearAutoRepairBlock(job) {

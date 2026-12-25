@@ -460,8 +460,8 @@ try {
   });
   assert.equal(extraEmailInput.status, 200, await extraEmailInput.text());
   const extraEmailDone = await waitForJob(headers, extraEmailJobId, (value) => value.status === "completed");
-  assert.equal(extraEmailDone.autoRepairEligible, false);
-  assert.match(extraEmailDone.autoRepairEligibilityReason, /邮箱验证码由用户手动输入/);
+  assert.equal(extraEmailDone.autoRepairEligible, true, "只有邮箱验证码是手动填的，密码和 2FA 仍可自动登录");
+  assert.match(extraEmailDone.autoRepairEligibilityReason, /需要邮箱验证码时等待用户填写/);
   const deleteExtraEmailResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
     method: "POST",
     headers,
@@ -1750,6 +1750,66 @@ try {
     assert.equal(scheduledRemoteAccounts.get(id), true);
   }
   for (const id of [96, 97, 98, 99]) assert.equal(updatedRemoteAccounts.has(id), false, `不应改动账号 #${id}`);
+
+  // 上次手动填过邮箱验证码的账号报 401 后也要重新登录，停在输入框等用户填写，填完再更新后台。
+  const manualOtpResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      email: "extra-email-console@example.com",
+      password: "saved-test-password",
+      totpSecret: "JBSWY3DPEHPK3PXP",
+    }),
+  });
+  const manualOtpText = await manualOtpResponse.text();
+  assert.equal(manualOtpResponse.status, 201, manualOtpText);
+  const manualOtpJobId = JSON.parse(manualOtpText).job.id;
+  const submitManualOtp = async () => {
+    await waitForJob(headers, manualOtpJobId, (value) => value.status === "email_otp");
+    const response = await fetch(`${baseUrl}/api/jobs/${manualOtpJobId}/input`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "email_otp", value: "123456" }),
+    });
+    assert.equal(response.status, 200, await response.text());
+  };
+  await submitManualOtp();
+  const manualOtpJob = await waitForJob(headers, manualOtpJobId, (value) => value.status === "completed");
+  remoteErrorAccounts = [{
+    id: 89,
+    name: "oauth---extra-email-console@example.com",
+    platform: "openai",
+    type: "oauth",
+    status: "error",
+    error_message: "Authentication failed (401): invalid or expired credentials",
+    credentials: { email: "extra-email-console@example.com" },
+    group_ids: [7],
+  }];
+  const checkManualOtpAccount = async () => {
+    const response = await fetch(`${baseUrl}/api/sub2api/monitor/check`, { method: "POST", headers });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text).result;
+  };
+  const manualOtpCheck = await checkManualOtpAccount();
+  assert.deepEqual([manualOtpCheck.checked, manualOtpCheck.started, manualOtpCheck.ineligible], [1, 1, 0]);
+  await waitForJob(headers, manualOtpJobId, (value) => value.status === "email_otp" && value.attempt > manualOtpJob.attempt);
+  const waitingCheck = await checkManualOtpAccount();
+  assert.deepEqual([waitingCheck.started, waitingCheck.busy], [0, 1], "等待填写期间不应重复登录");
+  assert.equal(updatedRemoteAccounts.has(89), false);
+  await submitManualOtp();
+  const manualOtpRepaired = await waitForJob(headers, manualOtpJobId, (value) => value.autoRepairLastSuccessAt);
+  assert.equal(manualOtpRepaired.attempt, manualOtpJob.attempt + 1);
+  assert.equal(manualOtpRepaired.autoRepairEligible, true, "下次失效时仍可自动重登");
+  assert.match(updatedRemoteAccounts.get(89).credentials.access_token, /^extra-email-login-access-extra-email-console@example_com\./);
+  assert.equal(remoteErrorAccounts[0].status, "active");
+  assert.equal(scheduledRemoteAccounts.get(89), true);
+  const deleteManualOtpResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [manualOtpJobId] }),
+  });
+  assert.equal(deleteManualOtpResponse.status, 200, await deleteManualOtpResponse.text());
 
   // 已确认是 free 的账号不再由巡检登录，手动重新登录仍可用。
   const monitorFreeResponse = await fetch(`${baseUrl}/api/jobs`, {
