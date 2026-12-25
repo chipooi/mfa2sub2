@@ -838,7 +838,7 @@ function App() {
       }
       if (failed) parts.push(`失败 ${failed} 条${failureReason ? `（${failureReason}）` : ""}`);
       if (data.skippedFree) {
-        parts.push(`跳过 ${data.skippedFree} 条 free 账号${data.reloginStarted ? `（已触发重登 ${data.reloginStarted} 条）` : ""}`);
+        parts.push(`跳过 ${data.skippedFree} 条 free 账号`);
       }
       if (data.skipped) parts.push(`跳过未完成 ${data.skipped} 条`);
       const poolPrefix = sub2apiProfiles.length > 1 ? `「${activeSub2ApiProfile.name}」` : "";
@@ -2744,14 +2744,7 @@ function PlanTypeBadge({ job }) {
   const plan = String(job.planType || "").trim().toLowerCase();
   if (!plan) return null;
   if (plan === "free") {
-    const retryText = job.freePlanReloginCount > 0
-      ? ` · 重登 ${job.freePlanReloginCount}/3`
-      : job.freePlanReloginWindowExpired
-        ? " · 超5h停重登"
-        : "";
-    return (
-      <span className="plan-pill free">FREE{retryText}</span>
-    );
+    return <span className="plan-pill free" title="free 账号不再自动重登，可手动重新登录">FREE</span>;
   }
   const label = plan.includes("business")
     ? "BUSINESS"

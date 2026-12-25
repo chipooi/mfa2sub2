@@ -206,7 +206,6 @@ try {
 
   const staleFreeRestored = page.jobs.find((job) => job.id === staleFreeId);
   assert.ok(staleFreeRestored);
-  assert.equal(staleFreeRestored.freePlanReloginWindowExpired, true);
   const staleReloginResponse = await fetch(`${baseUrl}/api/jobs/${staleFreeId}/relogin`, {
     method: "POST",
     headers,
@@ -224,12 +223,11 @@ try {
   await delay(250);
   const staleFreeSettled = (await fetch(`${baseUrl}/api/jobs`, { headers }).then((r) => r.json()))
     .jobs.find((job) => job.id === staleFreeId);
-  assert.equal(staleFreeSettled.attempt, 2, "must not auto-relogin again when >5h since login and plan is free");
-  assert.equal(staleFreeSettled.freePlanReloginCount, 0);
+  assert.equal(staleFreeSettled.attempt, 2, "登录结果为 free 时不应再自动重登");
   assert.equal(staleFreeSettled.planType, "free");
   assert.equal(staleFreeSettled.autoUploadStatus, "skipped");
-  assert.match(staleFreeSettled.autoUploadError || "", /超过 5 小时/);
-  assert.match(staleFreeSettled.prompt || "", /超 5 小时/);
+  assert.match(staleFreeSettled.autoUploadError || "", /账号为 free/);
+  assert.match(staleFreeSettled.prompt || "", /账号为 free/);
 
   const createResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",

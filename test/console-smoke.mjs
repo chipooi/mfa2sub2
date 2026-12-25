@@ -1203,24 +1203,32 @@ try {
   assert.ok(freeThenBizJob);
   assert.ok(alwaysFreeJob);
 
-  const freeThenBizDone = await waitForJob(
-    headers,
-    freeThenBizJob.id,
+  const isFreeSkipped = (value) => value.status === "completed" && value.autoUploadStatus === "skipped";
+  const alwaysFreeDone = await waitForJob(headers, alwaysFreeJob.id, isFreeSkipped);
+  assert.equal(alwaysFreeDone.attempt, 1, "登录结果为 free 时不应自动重登");
+  assert.equal(alwaysFreeDone.planType, "free");
+  assert.match(alwaysFreeDone.prompt, /账号为 free，不再自动重登/);
+  assert.equal((await waitForJob(headers, freeThenBizJob.id, isFreeSkipped)).attempt, 1);
+
+  // 手动重新登录不受限制，变回付费后照常上传。
+  const reloginFreeThenBiz = async (settled) => {
+    const response = await fetch(`${baseUrl}/api/jobs/${freeThenBizJob.id}/relogin`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        autoUploadSub2Api: true,
+        sub2apiConfig: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"], codexFingerprintMode: "session" },
+      }),
+    });
+    assert.equal(response.status, 200, await response.text());
+    return waitForJob(headers, freeThenBizJob.id, settled);
+  };
+  await reloginFreeThenBiz((value) => isFreeSkipped(value) && value.attempt === 2);
+  const freeThenBizDone = await reloginFreeThenBiz(
     (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
   );
-  assert.equal(freeThenBizDone.attempt, 3, "前两次 free 应触发 2 次自动重登，第 3 次拿到 business 后上传");
+  assert.equal(freeThenBizDone.attempt, 3);
   assert.equal(freeThenBizDone.planType, "self_serve_business_prolite");
-  assert.equal(freeThenBizDone.freePlanReloginCount, 0);
-
-  const alwaysFreeDone = await waitForJob(
-    headers,
-    alwaysFreeJob.id,
-    (value) => value.status === "completed" && value.autoUploadStatus === "skipped",
-  );
-  assert.equal(alwaysFreeDone.attempt, 4, "初始 1 次 + 最多自动重登 3 次 = 总计 4 次尝试");
-  assert.equal(alwaysFreeDone.freePlanReloginCount, 3);
-  assert.equal(alwaysFreeDone.planType, "free");
-  assert.match(alwaysFreeDone.prompt, /已自动重登 3 次仍为 free 账号/);
   assert.equal(uploadedAccounts.length, 1, "只应上传拿到 business 的账号，不应上传 always-free");
   assert.equal(uploadedAccounts[0].credentials.email, "free-then-business@example.com");
 
@@ -1232,7 +1240,7 @@ try {
       config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"] },
     }),
   });
-  assert.equal(manualUploadAlwaysFree.status, 409, "已重登 3 次仍为 free 的账号应阻止手动直接上传");
+  assert.equal(manualUploadAlwaysFree.status, 409, "free 账号应阻止手动直接上传");
 
   const deleteFreeBatchResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
     method: "POST",
@@ -1867,8 +1875,7 @@ try {
   const monitorFreeText = await monitorFreeResponse.text();
   assert.equal(monitorFreeResponse.status, 201, monitorFreeText);
   const monitorFreeJobId = JSON.parse(monitorFreeText).job.id;
-  // 计数会在最后一次重登开始前就变成 3，要等最终结论出现才算确认。
-  const isFreePlanConfirmed = (value) => value.status === "completed" && /已自动重登 3 次仍为 free/.test(value.prompt || "");
+  const isFreePlanConfirmed = (value) => value.status === "completed" && value.planType === "free";
   const confirmedFreeJob = await waitForJob(headers, monitorFreeJobId, isFreePlanConfirmed);
   remoteErrorAccounts = [{
     id: 90,
@@ -1893,9 +1900,9 @@ try {
   const manualFreeRelogin = await fetch(`${baseUrl}/api/jobs/${monitorFreeJobId}/relogin`, { method: "POST", headers, body: "{}" });
   assert.equal(manualFreeRelogin.status, 200, await manualFreeRelogin.text());
   await waitForJob(headers, monitorFreeJobId, (value) => (
-    isFreePlanConfirmed(value) && value.attempt === confirmedFreeJob.attempt + 4
+    isFreePlanConfirmed(value) && value.attempt === confirmedFreeJob.attempt + 1
   ));
-  await checkFreeAccountSkipped(confirmedFreeJob.attempt + 4);
+  await checkFreeAccountSkipped(confirmedFreeJob.attempt + 1);
   const deleteMonitorFreeResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
     method: "POST",
     headers,

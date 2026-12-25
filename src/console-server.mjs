@@ -47,9 +47,7 @@ const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
 const SUB2API_PROXY_CURSOR_FILENAME = "sub2api-proxy-cursor.json";
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
-const MAX_FREE_PLAN_RELOGINS = 3;
 const MANUAL_EMAIL_OTP_REASON = "邮箱验证码由用户手动输入";
-const FREE_PLAN_RELOGIN_WINDOW_MS = readDurationEnv("FREE_PLAN_RELOGIN_WINDOW_MS", 5 * 60 * 60_000, 0);
 const MAIL_POLL_INTERVAL_MS = 2_500;
 const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
 const MAX_MAIL_REQUEST_BODY_BYTES = 64 * 1024;
@@ -658,61 +656,20 @@ async function handleApi(req, res, requestUrl) {
       else uploadable.push(job);
     }
 
-    let reloginStarted = 0;
-    let skippedExpiredWindow = 0;
-    const remoteProxyMapForFree = freeJobs.length > 0 && config.useProxyPoolForLogin && config.proxyPoolMode !== "none"
-      ? await listSub2ApiRemoteProxyIdsByEmail(config)
-      : null;
     for (const freeJob of freeJobs) {
       await withEmailJobLock(freeJob.email, async () => {
-        const windowExpired = isFreePlanReloginWindowExpired(freeJob);
-        if (!windowExpired && (freeJob.freePlanReloginCount || 0) < MAX_FREE_PLAN_RELOGINS && canForceRelogin(freeJob)) {
-          let reloginOptions = {};
-          if (config.useProxyPoolForLogin && config.proxyPoolMode !== "none") {
-            const assigned = resolveLoginProxyAssignmentsForJobs(config, [freeJob], remoteProxyMapForFree)[0];
-            assertValidLoginProxyAssignments([freeJob], [assigned], poolRefresh);
-            reloginOptions = applyAssignedLoginProxyToOptions({}, assigned, freeJob);
-          }
-          freeJob.freePlanReloginCount = Number(freeJob.freePlanReloginCount || 0) + 1;
-          freeJob.autoUploadSub2Api = true;
-          freeJob.autoUploadSub2ApiConfig = config;
-          freeJob.autoUploadStatus = "pending";
-          freeJob.autoUploadError = null;
-          await forceReloginJob(freeJob, reloginOptions, { freePlanRetry: true });
-          reloginStarted += 1;
-        } else {
-          if (windowExpired) skippedExpiredWindow += 1;
-          freeJob.autoUploadSub2Api = false;
-          freeJob.autoUploadSub2ApiConfig = null;
-          freeJob.autoUploadStatus = "skipped";
-          freeJob.autoUploadError = windowExpired
-            ? "距离登录时间已超过 5 小时，获取到 free 账号，不再自动重登，已阻止上传 Sub2API"
-            : `已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍为 free 账号，已阻止上传 Sub2API`;
-          touch(freeJob);
-          await saveJobMetadata(freeJob);
-        }
+        if (isActive(freeJob.status)) return;
+        freeJob.autoUploadSub2Api = false;
+        freeJob.autoUploadSub2ApiConfig = null;
+        freeJob.autoUploadStatus = "skipped";
+        freeJob.autoUploadError = "账号为 free，已阻止上传 Sub2API";
+        touch(freeJob);
+        await saveJobMetadata(freeJob);
       });
     }
 
     if (uploadable.length === 0) {
-      if (reloginStarted > 0) {
-        sendJson(res, 200, {
-          selected: selected.length,
-          uploaded: 0,
-          skipped: selected.length - downloadable.length,
-          skippedFree: freeJobs.length,
-          reloginStarted,
-          groupIds: config.groupIds,
-          result: { success: 0, failed: 0 },
-        });
-        return;
-      }
-      throw httpError(
-        409,
-        skippedExpiredWindow === freeJobs.length
-          ? "选中的账号均为 free 账号且距离登录时间已超过 5 小时，不再自动重登并已阻止上传 Sub2API"
-          : `选中的账号均为 free 账号（已超过重登限制），已阻止直接上传 Sub2API`,
-      );
+      throw httpError(409, "选中的账号均为 free 账号，已阻止上传 Sub2API");
     }
 
     const { created, updated, failed, result } = await syncJobsToSub2Api(uploadable, config);
@@ -725,7 +682,6 @@ async function handleApi(req, res, requestUrl) {
       failed,
       skipped: selected.length - downloadable.length,
       skippedFree: freeJobs.length,
-      reloginStarted,
       groupIds: config.groupIds,
       proxyPoolRefreshed: poolRefresh.refreshed,
       proxyPoolCount: poolRefresh.count,
@@ -1090,8 +1046,6 @@ async function startJob(email, credentials = {}, proxyUrl = null, options = {}) 
     autoUploadError: null,
     autoUploadedAt: null,
     planType: null,
-    firstLoginAt: null,
-    freePlanReloginCount: 0,
     ...newSmsState(),
   };
   beginAuthorizationAutomationAttempt(job, "initial");
@@ -1282,39 +1236,16 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
     const planType = await readExportedAccountPlanType(job.outputPath);
     job.planType = planType || null;
     const nowIso = new Date().toISOString();
-    const freeReloginWindowExpired = isFreePlanReloginWindowExpired(job);
-    if (!job.firstLoginAt) job.firstLoginAt = nowIso;
     if (isFreePlanType(planType)) {
-      if (!freeReloginWindowExpired && Number(job.freePlanReloginCount || 0) < MAX_FREE_PLAN_RELOGINS) {
-        job.freePlanReloginCount = Number(job.freePlanReloginCount || 0) + 1;
-        job.loginCheckpointAvailable = false;
-        job.status = "completed";
-        const preservedAutoRepair = job.autoRepairOperation || null;
-        await forceReloginJob(job, {}, { autoRepair: preservedAutoRepair, freePlanRetry: true });
-        scheduleQueuedJobs();
-        return;
-      }
       job.loginCheckpointAvailable = false;
       job.status = "completed";
       job.completedAt = nowIso;
       job.autoUploadSub2Api = false;
       job.autoUploadSub2ApiConfig = null;
       job.autoUploadStatus = "skipped";
-      if (freeReloginWindowExpired) {
-        job.autoUploadError = "距离登录时间已超过 5 小时，重登获取到 free 账号，不再自动重登，已跳过上传 Sub2API";
-        job.prompt = "距离登录已超 5 小时且为 free 账号，不再重登";
-        appendJobLog(
-          job,
-          "[plan-check] 距离登录时间已超过 5 小时，本次重登获取到 free 账号，不再自动重登并跳过上传 Sub2API。\n",
-        );
-      } else {
-        job.autoUploadError = `已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍为 free 账号，已跳过上传 Sub2API`;
-        job.prompt = `已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍为 free 账号，未上传 Sub2API`;
-        appendJobLog(
-          job,
-          `[plan-check] 已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍获取到 free 账号，已停止重登并跳过上传 Sub2API。\n`,
-        );
-      }
+      job.autoUploadError = "账号为 free，不再自动重登，已跳过上传 Sub2API";
+      job.prompt = "账号为 free，不再自动重登，未上传 Sub2API";
+      appendJobLog(job, "[plan-check] 本次登录获取到 free 账号，不再自动重登并跳过上传 Sub2API。\n");
       touch(job);
       await saveJobMetadata(job);
       if (job.autoRepairOperation) {
@@ -1324,7 +1255,6 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
       return;
     }
 
-    job.freePlanReloginCount = 0;
     job.loginCheckpointAvailable = false;
     job.status = "completed";
     job.prompt = "授权完成，可以下载导入文件";
@@ -1413,7 +1343,6 @@ async function retryJob(job, options = {}) {
   job.autoRepairOperation = null;
   job.autoRepairPendingAccountIds = [];
   job.autoRepairPendingBackend = null;
-  job.freePlanReloginCount = 0;
   applyOptionalAutoUploadOption(job, options);
   beginAuthorizationAutomationAttempt(job, "manual_retry");
   recordJobOperation(job, resumingCheckpoint ? "resume" : "reauthorize");
@@ -1456,7 +1385,6 @@ async function regenerateJob(job, options = {}) {
   job.proxySessionAttemptIds.clear();
   job.proxyCheckFailedIds.clear();
   job.proxyAttemptParserTail = "";
-  job.freePlanReloginCount = 0;
   applyOptionalAutoUploadOption(job, options);
   recordJobOperation(job, "reauthorize");
   appendJobLog(job, `\n[refresh] 第 ${job.attempt} 次生成：优先使用已有刷新令牌。\n`);
@@ -1512,15 +1440,14 @@ async function forceReloginJob(job, options = {}, context = {}) {
   job.proxyAttemptParserTail = "";
   job.mailCandidateCounts.clear();
   job.attempt += 1;
-  if (!context.autoRepair && !context.freePlanRetry) {
+  if (!context.autoRepair) {
     clearAutoRepairBlock(job);
     job.autoRepairPendingAccountIds = [];
     job.autoRepairPendingBackend = null;
-    job.freePlanReloginCount = 0;
     applyOptionalAutoUploadOption(job, options);
   }
   job.autoRepairOperation = context.autoRepair || null;
-  if (context.autoRepair && !context.freePlanRetry) {
+  if (context.autoRepair) {
     job.autoRepairLastAttemptAt = new Date().toISOString();
     job.autoRepairLastError = null;
     job.autoRepairPendingAccountIds = [...new Set(context.autoRepair.accountIds || [])];
@@ -1528,28 +1455,20 @@ async function forceReloginJob(job, options = {}, context = {}) {
   }
   beginAuthorizationAutomationAttempt(
     job,
-    context.freePlanRetry ? "free_plan_relogin" : (context.autoRepair ? "sub2api_monitor" : "manual_relogin"),
+    context.autoRepair ? "sub2api_monitor" : "manual_relogin",
   );
   recordJobOperation(
     job,
-    context.freePlanRetry ? "free_plan_relogin" : (context.autoRepair ? "automatic_relogin" : "relogin"),
+    context.autoRepair ? "automatic_relogin" : "relogin",
   );
   appendJobLog(
     job,
-    context.freePlanRetry
-      ? `\n[plan-check] 第 ${job.attempt} 次授权：检测到获取到 free 账号，暂不上传 Sub2API，正在自动重登（第 ${job.freePlanReloginCount}/${MAX_FREE_PLAN_RELOGINS} 次）。\n`
-      : `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录${job.sub2apiProxyId && job.sub2apiProxyLabel ? `（${options.sub2apiProxyReused ? "沿用原" : "使用"} Sub2API 代理 ${job.sub2apiProxyLabel} / #${job.sub2apiProxyId}）` : ""}。\n`,
+    `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录${job.sub2apiProxyId && job.sub2apiProxyLabel ? `（${options.sub2apiProxyReused ? "沿用原" : "使用"} Sub2API 代理 ${job.sub2apiProxyLabel} / #${job.sub2apiProxyId}）` : ""}。\n`,
   );
   if (job.hasTotpCredential && !job.totpSecret) {
     appendJobLog(job, "[mfa] 本地未能读取已记录的 2FA 密钥，遇到 2FA 时需要手动输入验证码。\n");
   }
-  enqueueJob(
-    job,
-    "full",
-    context.freePlanRetry
-      ? `检测到 free 账号，正在自动重登（第 ${job.freePlanReloginCount}/${MAX_FREE_PLAN_RELOGINS} 次）`
-      : "正在强制重新登录并完成授权",
-  );
+  enqueueJob(job, "full", "正在强制重新登录并完成授权");
 }
 
 async function reloadMissingJobCredentials(job) {
@@ -3293,7 +3212,8 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
                 summary.busy += accounts.length;
                 return;
               }
-              if (isConfirmedFreePlan(job)) {
+              // free 账号重登也不会变回付费，巡检不再登录；手动重新登录仍可用。
+              if (isFreePlanType(job.planType)) {
                 summary.freePlan += accounts.length;
                 return;
               }
@@ -4319,20 +4239,6 @@ function isFreePlanType(planType) {
   return String(planType || "").trim().toLowerCase() === "free";
 }
 
-// 已用完自动重登机会仍是 free 的账号，巡检不再登录；手动重新登录会重新计数。
-function isConfirmedFreePlan(job) {
-  return isFreePlanType(job.planType)
-    && (Number(job.freePlanReloginCount || 0) >= MAX_FREE_PLAN_RELOGINS || isFreePlanReloginWindowExpired(job));
-}
-
-function isFreePlanReloginWindowExpired(job, nowMs = Date.now()) {
-  const reference = job?.firstLoginAt || job?.completedAt || null;
-  if (!reference) return false;
-  const referenceMs = Date.parse(reference);
-  if (!Number.isFinite(referenceMs)) return false;
-  return nowMs - referenceMs > FREE_PLAN_RELOGIN_WINDOW_MS;
-}
-
 async function finishSub2ApiAutoUpload(job) {
   if (!job.autoUploadSub2Api || !job.resultSaved || job.autoRepairOperation) return false;
   const planType = await readExportedAccountPlanType(job.outputPath);
@@ -4549,9 +4455,6 @@ function publicJob(job) {
     autoUploadError: job.autoUploadError || null,
     autoUploadedAt: job.autoUploadedAt || null,
     planType: job.planType || null,
-    firstLoginAt: job.firstLoginAt || null,
-    freePlanReloginCount: Number(job.freePlanReloginCount || 0),
-    freePlanReloginWindowExpired: isFreePlanReloginWindowExpired(job),
     attempt: job.attempt,
     queuePosition: job.status === "queued" ? getQueuePosition(job) : 0,
   };
@@ -4892,7 +4795,6 @@ async function syncCompletedOutputs(force = false) {
           ...restoredTotpSetupState(metadata, storedCredentials),
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
-          firstLoginAt: metadata.first_login_at || metadata.completed_at || metadata.created_at || completedAt,
           totpSetupError: restoredOperation.totpSetupError,
           passwordAddError: restoredOperation.passwordAddError,
           passwordAddedAt: metadata.password_added_at || passwordRecovery.addedAt || null,
@@ -5376,10 +5278,6 @@ function restoredAutoRepairState(metadata = {}) {
     planType: metadata.plan_type || null,
     sub2apiProxyId: Number(metadata.sub2api_proxy_id || 0) || 0,
     sub2apiProxyLabel: metadata.sub2api_proxy_label || null,
-    firstLoginAt: metadata.first_login_at || metadata.completed_at || null,
-    freePlanReloginCount: Number.isSafeInteger(Number(metadata.free_plan_relogin_count))
-      ? Math.max(0, Number(metadata.free_plan_relogin_count))
-      : 0,
   };
 }
 
@@ -5942,8 +5840,6 @@ async function saveJobMetadata(job) {
         plan_type: job.planType || null,
         sub2api_proxy_id: Number(job.sub2apiProxyId || 0) || 0,
         sub2api_proxy_label: job.sub2apiProxyLabel || null,
-        first_login_at: job.firstLoginAt || null,
-        free_plan_relogin_count: Number(job.freePlanReloginCount || 0),
         updated_at: new Date().toISOString(),
       };
       const tempPath = `${metadataPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
