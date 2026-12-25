@@ -18,6 +18,8 @@ const skipOutputPath = path.join(tempRoot, "skip-sub2api-import-oauth.json");
 const skipCheckpointPath = path.join(tempRoot, "skip-login-checkpoint.json");
 const directOutputPath = path.join(tempRoot, "direct-sub2api-import-oauth.json");
 const directCheckpointPath = path.join(tempRoot, "direct-login-checkpoint.json");
+const businessOutputPath = path.join(tempRoot, "business-sub2api-import-oauth.json");
+const businessCheckpointPath = path.join(tempRoot, "business-login-checkpoint.json");
 const totpResultPath = path.join(tempRoot, "totp-setup-result.json");
 const mockServer = spawn(process.execPath, [
   path.join(projectRoot, "test", "mock-password-mfa-server.mjs"),
@@ -142,6 +144,28 @@ try {
   const directExport = JSON.parse(await fs.readFile(directOutputPath, "utf8"));
   assert.equal(directExport.accounts?.[0]?.credentials?.email, "direct-codex-callback@example.com");
 
+  const businessWorkspaceLogin = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--email", "business-workspace@example.com",
+    "--chatgpt-base", baseUrl,
+    "--auth-base", baseUrl,
+    "--output-mode", "sub2api",
+    "--sub2api-out", businessOutputPath,
+    "--checkpoint", businessCheckpointPath,
+    "--verbose",
+  ], {
+    CHATGPT_LOGIN_PASSWORD: "local-test-password",
+    CHATGPT_TOTP_SECRET: "JBSWY3DPEHPK3PXP",
+  });
+
+  assert.equal(businessWorkspaceLogin.code, 0, processFailure(businessWorkspaceLogin));
+  assert.match(businessWorkspaceLogin.output, /\[web\] Workspaces: .* -> selected workspace-business/);
+  assert.match(businessWorkspaceLogin.output, /\[5\/5\] Workspaces: .* -> selected workspace-business/);
+
+  const stateAfterBusinessWorkspace = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
+  assert.equal(stateAfterBusinessWorkspace.chatgptWorkspaceSelected, true);
+  assert.equal(stateAfterBusinessWorkspace.workspaceSelectionCount, 8);
+
   const setupTotp = await runNode([
     path.join(projectRoot, "src", "protocol-login.mjs"),
     "--email", "setup-totp@example.com",
@@ -164,6 +188,39 @@ try {
   assert.equal(setupResult.secret, "NB2W45DFOIZAQWER");
   assert.equal(setupResult.activation_mode, "automatic");
   assert.equal(setupResult.activation_succeeded, true);
+
+  const resetTotpResultPath = path.join(tempRoot, "totp-reset-result.json");
+  const resetTotp = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--email", "reset-totp@example.com",
+    "--setup-totp",
+    "--reset-totp",
+    "--logout-all",
+    "--totp-result", resetTotpResultPath,
+    "--chatgpt-base", baseUrl,
+    "--auth-base", baseUrl,
+    "--verbose",
+  ], {
+    CHATGPT_LOGIN_PASSWORD: "local-test-password",
+    CHATGPT_TOTP_SECRET: "JBSWY3DPEHPK3PXP",
+  });
+  assert.equal(resetTotp.code, 0, processFailure(resetTotp));
+  assert.match(resetTotp.output, /\[2fa-reset-disabling\]/);
+  assert.match(resetTotp.output, /\[2fa-reset-disabled\]/);
+  assert.match(resetTotp.output, /\[2fa-logout-all\]/);
+  assert.match(resetTotp.output, /\[ok\] Logged out of all devices/);
+  assert.match(resetTotp.output, /\[ok\] 2FA reset activated/);
+  assert.doesNotMatch(resetTotp.output, /ONSWG4TFOQQHEZLTMV2A/);
+  const resetResult = JSON.parse(await fs.readFile(resetTotpResultPath, "utf8"));
+  assert.equal(resetResult.reset, true);
+  assert.equal(resetResult.secret, "ONSWG4TFOQQHEZLTMV2A");
+  assert.equal(resetResult.activation_succeeded, true);
+  assert.equal(resetResult.logout_all_requested, true);
+  assert.equal(resetResult.logout_all_succeeded, true);
+  const stateAfterReset = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
+  assert.deepEqual(stateAfterReset.disabledFactorIds, ["existing-totp-factor"]);
+  assert.equal(stateAfterReset.logoutAllCount, 1);
+  assert.equal(stateAfterReset.totpEnabled, true);
   console.log("password/email OTP + 2FA workspace smoke tests passed");
 } catch (error) {
   error.message = `${error.message}\nMock server output:\n${serverLogs}`;

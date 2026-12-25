@@ -60,6 +60,7 @@ try {
   const firstExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(firstExport.type, "sub2api-data");
   assert.equal(firstExport.accounts?.[0]?.credentials?.email, "add-phone-page@example.com");
+  assertSub2ApiDefaults(firstExport.accounts[0]);
 
   const passwordAddResultPath = path.join(tempRoot, "password-add-result.json");
   const newPassword = "Added_Test_4826!";
@@ -149,6 +150,16 @@ try {
   assert.match(wrongEmailOtpLogin.output, /\[email-otp-rejected\].*邮箱验证码错误/);
   assert.equal(await fileExists(wrongEmailOtpOutputPath), true);
 
+  // 模拟旧版本导出的文件：硬编码的脏值应在刷新时被清理。
+  const legacyExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
+  Object.assign(legacyExport.accounts[0].extra, {
+    openai_oauth_responses_websockets_v2_enabled: false,
+    openai_oauth_responses_websockets_v2_mode: "off",
+    privacy_mode: "training_set_failed",
+  });
+  delete legacyExport.accounts[0].extra.openai_request_timezone;
+  await fs.writeFile(outputPath, JSON.stringify(legacyExport));
+
   const refresh = await runNode([
     path.join(projectRoot, "src", "protocol-login.mjs"),
     "--refresh-sub2api",
@@ -164,6 +175,7 @@ try {
   const refreshedExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(refreshedExport.type, "sub2api-data");
   assert.equal(refreshedExport.accounts?.[0]?.credentials?.refresh_token, "mock-refresh-token");
+  assertSub2ApiDefaults(refreshedExport.accounts[0]);
 
   const riskOutputPath = path.join(tempRoot, "risk-sub2api.json");
   const riskLogin = await runNode([
@@ -344,6 +356,20 @@ try {
   if (isRunning(mockServer)) mockServer.kill("SIGKILL");
   await Promise.race([serverExit, delay(2_000)]);
   await fs.rm(tempRoot, { recursive: true, force: true });
+}
+
+function assertSub2ApiDefaults(account) {
+  assert.equal(account.concurrency, 30);
+  assert.equal(account.priority, 1);
+  assert.equal(account.rate_multiplier, 1);
+  assert.equal(account.group_rate_multiplier, 1);
+  assert.equal(account.auto_pause_on_expired, true);
+  assert.equal(account.extra.codex_fingerprint_mode, "off");
+  assert.equal(account.extra.openai_long_context_billing_enabled, false);
+  assert.equal(account.extra.openai_request_timezone, "America/Los_Angeles");
+  for (const key of ["privacy_mode", "openai_oauth_responses_websockets_v2_enabled", "openai_oauth_responses_websockets_v2_mode"]) {
+    assert.equal(Object.hasOwn(account.extra, key), false, `${key} 不应写入导入文件`);
+  }
 }
 
 async function runNode(args, inputSteps = [], extraEnv = {}) {

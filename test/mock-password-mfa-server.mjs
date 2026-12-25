@@ -8,12 +8,15 @@ const factorId = "0123456789abcdef0123456789abcdef";
 const password = "local-test-password";
 const totpSecret = "JBSWY3DPEHPK3PXP";
 const organizationWorkspaceId = "workspace-organization";
+const businessWorkspaceId = "workspace-business";
 const personalWorkspaceId = "workspace-personal";
 let chatgptWorkspaceSelected = false;
 let chatgptLoginComplete = false;
 let workspaceSelectionCount = 0;
 let selectedEmail = "mfa-test@example.com";
 let totpEnabled = false;
+let disabledFactorIds = [];
+let logoutAllCount = 0;
 let passwordVerifySentinelCount = 0;
 
 const server = http.createServer(async (req, res) => {
@@ -41,6 +44,9 @@ const server = http.createServer(async (req, res) => {
       chatgptWorkspaceSelected,
       workspaceSelectionCount,
       passwordVerifySentinelCount,
+      totpEnabled,
+      disabledFactorIds,
+      logoutAllCount,
     });
   }
   if (req.method === "POST" && url.pathname === "/api/auth/signin/openai") {
@@ -87,24 +93,50 @@ const server = http.createServer(async (req, res) => {
     if (selectedEmail === "setup-totp@example.com" && totpEnabled) {
       return sendJson(res, 503, { error: { message: "simulated confirmation failure" } });
     }
+    const enabledForAccount = selectedEmail === "reset-totp@example.com" ? totpEnabled : totpEnabled;
     return sendJson(res, 200, {
-      mfa_enabled: totpEnabled,
-      mfa_enabled_v2: totpEnabled,
-      factors: { totp: totpEnabled ? [{ id: "setup-factor", factor_type: "totp" }] : [], push_auth: null, passkeys: [], sms: [] },
+      mfa_enabled: enabledForAccount,
+      mfa_enabled_v2: enabledForAccount,
+      factors: {
+        totp: enabledForAccount
+          ? [{ id: selectedEmail === "reset-totp@example.com" ? "existing-totp-factor" : "setup-factor", factor_type: "totp" }]
+          : [],
+        push_auth: null,
+        passkeys: [],
+        sms: [],
+      },
     });
   }
+  if (req.method === "POST" && url.pathname === "/backend-api/accounts/mfa/user/disable_in_house") {
+    const payload = parseJson(body);
+    if (!payload.factor_id || !totpEnabled) {
+      return sendJson(res, 400, { error: { message: "invalid factor_id" } });
+    }
+    disabledFactorIds.push(payload.factor_id);
+    totpEnabled = false;
+    return sendJson(res, 200, { success: true });
+  }
+  if (req.method === "POST" && url.pathname === "/backend-api/accounts/logout_all") {
+    logoutAllCount += 1;
+    return sendJson(res, 200, {});
+  }
   if (req.method === "POST" && url.pathname === "/backend-api/accounts/mfa/enroll") {
-    if (selectedEmail !== "setup-totp@example.com" || totpEnabled) return sendJson(res, 409, { error: { message: "already enabled" } });
+    if (!["setup-totp@example.com", "reset-totp@example.com"].includes(selectedEmail) || totpEnabled) {
+      return sendJson(res, 409, { error: { message: "already enabled" } });
+    }
+    const nextSecret = selectedEmail === "reset-totp@example.com" ? "ONSWG4TFOQQHEZLTMV2A" : "NB2W45DFOIZAQWER";
     return sendJson(res, 200, {
-      secret: "NB2W45DFOIZAQWER",
-      session_id: "mock-enroll-session",
+      secret: nextSecret,
+      session_id: selectedEmail === "reset-totp@example.com" ? "mock-reset-session" : "mock-enroll-session",
       factor: { id: "setup-factor", factor_type: "totp", is_recovery: false },
     });
   }
   if (req.method === "POST" && url.pathname === "/backend-api/accounts/mfa/user/activate_enrollment") {
     const payload = parseJson(body);
-    const acceptedCodes = [-1, 0, 1].map((offset) => generateTotp("NB2W45DFOIZAQWER", Date.now() + offset * 30_000));
-    if (!acceptedCodes.includes(payload.code) || payload.factor_type !== "totp" || payload.session_id !== "mock-enroll-session") {
+    const expectedSecret = selectedEmail === "reset-totp@example.com" ? "ONSWG4TFOQQHEZLTMV2A" : "NB2W45DFOIZAQWER";
+    const expectedSession = selectedEmail === "reset-totp@example.com" ? "mock-reset-session" : "mock-enroll-session";
+    const acceptedCodes = [-1, 0, 1].map((offset) => generateTotp(expectedSecret, Date.now() + offset * 30_000));
+    if (!acceptedCodes.includes(payload.code) || payload.factor_type !== "totp" || payload.session_id !== expectedSession) {
       return sendJson(res, 400, { error: { message: "invalid setup code" } });
     }
     totpEnabled = true;
@@ -123,8 +155,21 @@ const server = http.createServer(async (req, res) => {
     if (!hasPasswordVerifySentinel(req) || payload.type !== "totp" || payload.id !== factorId || !acceptedCodes.includes(payload.code)) {
       return sendJson(res, 400, { error: { message: "invalid totp" } });
     }
-    if (selectedEmail === "skip-workspace@example.com") {
+    if (selectedEmail === "skip-workspace@example.com" || selectedEmail === "reset-totp@example.com") {
       return sendJson(res, 200, { continue_url: `${base}/web-callback`, page: { type: "workspace" } });
+    }
+    if (selectedEmail === "business-workspace@example.com") {
+      const cookiePayload = Buffer.from(JSON.stringify({
+        workspaces: [
+          { id: personalWorkspaceId, kind: "personal" },
+          { id: businessWorkspaceId, kind: "business", structure: "workspace", title: "Acme Biz" },
+        ],
+      })).toString("base64url");
+      res.setHeader("set-cookie", `oai-client-auth-session=${cookiePayload}.sig; Path=/`);
+      return sendJson(res, 200, {
+        continue_url: `${base}/workspace`,
+        page: { type: "workspace" },
+      });
     }
     return sendJson(res, 200, {
       continue_url: `${base}/workspace`,
@@ -160,6 +205,16 @@ const server = http.createServer(async (req, res) => {
         page: { type: "external_url" },
       });
     }
+    if (selectedEmail === "business-workspace@example.com") {
+      return sendJson(res, 200, {
+        "oai-client-auth-session": {
+          workspaces: [
+            { id: personalWorkspaceId, kind: "personal" },
+            { id: businessWorkspaceId, kind: "team", plan_type: "business", title: "Acme Biz" },
+          ],
+        },
+      });
+    }
     return sendJson(res, 200, {
       "oai-client-auth-session": {
         workspaces: [
@@ -171,15 +226,18 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && url.pathname === "/api/accounts/workspace/select") {
     const payload = parseJson(body);
+    const expectedWorkspaceId = selectedEmail === "business-workspace@example.com"
+      ? businessWorkspaceId
+      : organizationWorkspaceId;
     if (!chatgptWorkspaceSelected && selectedEmail !== "skip-workspace@example.com") {
-      if (payload.workspace_id !== organizationWorkspaceId) {
+      if (payload.workspace_id !== expectedWorkspaceId) {
         return sendJson(res, 400, { error: { message: "unexpected ChatGPT workspace" } });
       }
       chatgptWorkspaceSelected = true;
       workspaceSelectionCount += 1;
       return sendJson(res, 200, { continue_url: `${base}/web-callback`, page: { type: "external_url" } });
     }
-    if (payload.workspace_id !== organizationWorkspaceId) {
+    if (payload.workspace_id !== expectedWorkspaceId) {
       return sendJson(res, 400, { error: { message: "unexpected Codex workspace" } });
     }
     workspaceSelectionCount += 1;

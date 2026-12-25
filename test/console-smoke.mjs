@@ -14,7 +14,13 @@ const baseUrl = `http://127.0.0.1:${port}`;
 const sub2apiPort = await findAvailablePort();
 const sub2apiUrl = `http://127.0.0.1:${sub2apiPort}`;
 let uploadedAccounts = [];
+const uploadedAccountsByEmail = new Map();
 let remoteErrorAccounts = [];
+let mockSub2ApiProxies = [
+  { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" },
+];
+let mockSub2ApiFailProxies = false;
+let mockSub2ApiPaginatedGroupsOnly = false;
 const updatedRemoteAccounts = new Map();
 const clearedRemoteAccountIds = new Set();
 const scheduledRemoteAccounts = new Map();
@@ -27,6 +33,11 @@ const sub2api = http.createServer(async (req, res) => {
     return;
   }
   if (req.method === "GET" && req.url === "/api/v1/admin/groups/all?platform=openai") {
+    if (mockSub2ApiPaginatedGroupsOnly) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "not found" }));
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify([
       { id: 7, name: "测试号池", status: "active" },
@@ -34,9 +45,24 @@ const sub2api = http.createServer(async (req, res) => {
     ]));
     return;
   }
-  if (req.method === "GET" && req.url === "/api/v1/admin/proxies/all") {
+  if (req.method === "GET" && req.url === "/api/v1/admin/groups?platform=openai&page=1&page_size=200") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify([{ id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" }]));
+    res.end(JSON.stringify({
+      code: 0,
+      data: {
+        items: [{ id: 19, name: "分页号池", status: "active", platform: "openai" }],
+      },
+    }));
+    return;
+  }
+  if (req.method === "GET" && (req.url === "/api/v1/admin/proxies/all" || req.url === "/api/v1/admin/proxies?page=1&page_size=200")) {
+    if (mockSub2ApiFailProxies) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "proxy endpoint unavailable" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(mockSub2ApiProxies));
     return;
   }
   if (req.method === "POST" && req.url === "/api/v1/admin/accounts/batch") {
@@ -44,6 +70,10 @@ const sub2api = http.createServer(async (req, res) => {
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     uploadedAccounts = body.accounts || [];
+    for (const account of uploadedAccounts) {
+      const email = String(account?.credentials?.email || account?.extra?.email || "").trim().toLowerCase();
+      if (email) uploadedAccountsByEmail.set(email, account);
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ success: uploadedAccounts.length, failed: 0, results: [] }));
     return;
@@ -622,6 +652,29 @@ try {
     proxies: [{ id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ipAddress: "203.0.113.10", status: "active" }],
   });
 
+  // Resilient options fetch: /admin suffix stripped, unrelated invalid draft fields ignored, proxy failure doesn't drop groups, paginated groups fallback works
+  mockSub2ApiFailProxies = true;
+  mockSub2ApiPaginatedGroupsOnly = true;
+  const resilientOptionsRes = await fetch(`${baseUrl}/api/sub2api/options`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      config: {
+        baseUrl: `${sub2apiUrl}/admin/groups`,
+        adminApiKey: "test-admin-key",
+        concurrency: "not-a-number-yet",
+      },
+    }),
+  });
+  const resilientOptionsText = await resilientOptionsRes.text();
+  assert.equal(resilientOptionsRes.status, 200, resilientOptionsText);
+  const resilientOptions = JSON.parse(resilientOptionsText);
+  assert.deepEqual(resilientOptions.groups, [{ id: 19, name: "分页号池", status: "active", platform: "openai" }]);
+  assert.deepEqual(resilientOptions.proxies, []);
+  assert.ok(Array.isArray(resilientOptions.warnings) && resilientOptions.warnings.length === 1);
+  mockSub2ApiFailProxies = false;
+  mockSub2ApiPaginatedGroupsOnly = false;
+
   const uploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
     method: "POST",
     headers,
@@ -656,6 +709,80 @@ try {
   assert.deepEqual(uploadedAccounts[0].credentials.model_mapping, { "gpt-5": "gpt-5", "gpt-5-mini": "gpt-5-mini" });
   assert.equal(uploadedAccounts[0].credentials.email, "account-profile@example.com");
 
+  // Multi-proxy pool round-robin: 3 accounts across 2 proxies -> [11, 12, 11], then next single uploads -> 12, 11
+  const poolBatchIds = [profileJob.id, incompleteTotpId, jobId];
+  const poolConfig = { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"], proxyIds: ["11", "12"] };
+  const poolUpload1 = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: poolBatchIds, config: poolConfig }),
+  });
+  assert.equal(poolUpload1.status, 200, await poolUpload1.text());
+  assert.deepEqual(
+    uploadedAccounts.map((account) => account.proxy_id),
+    [11, 12, 11],
+    "3 accounts over 2-proxy pool should assign 1 proxy per account and wrap around in order",
+  );
+
+  const poolUpload2 = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [profileJob.id], config: poolConfig }),
+  });
+  assert.equal(poolUpload2.status, 200, await poolUpload2.text());
+  assert.equal(uploadedAccounts[0].proxy_id, 12, "next single upload should continue round-robin at index 1");
+
+  const poolUpload3 = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [profileJob.id], config: poolConfig }),
+  });
+  assert.equal(poolUpload3.status, 200, await poolUpload3.text());
+  assert.equal(uploadedAccounts[0].proxy_id, 11, "subsequent upload should wrap back to first proxy");
+
+  // Dynamic auto_all proxy pool: fetches fresh pool at each batch start and adapts when Sub2API rotates proxies
+  mockSub2ApiProxies = [
+    { id: 21, name: "PoolA-1", protocol: "socks5", host: "10.0.0.21", port: 443, status: "active" },
+    { id: 99, name: "Disabled", protocol: "socks5", host: "10.0.0.99", port: 443, status: "disabled" },
+    { id: 22, name: "PoolA-2", protocol: "socks5", host: "10.0.0.22", port: 443, status: "active" },
+  ];
+  const autoPoolConfig = { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"], proxyPoolMode: "auto_all" };
+  const autoPoolUpload1 = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: poolBatchIds, config: autoPoolConfig }),
+  });
+  const autoPoolData1 = await autoPoolUpload1.json();
+  assert.equal(autoPoolUpload1.status, 200);
+  assert.equal(autoPoolData1.proxyPoolRefreshed, true);
+  assert.equal(autoPoolData1.proxyPoolCount, 2);
+  assert.deepEqual(
+    uploadedAccounts.map((account) => account.proxy_id),
+    [21, 22, 21],
+    "auto_all should fetch active proxies at start and skip disabled proxies",
+  );
+
+  // Simulate Sub2API swapping out the entire proxy pool before the next batch
+  mockSub2ApiProxies = [
+    { id: 31, name: "PoolB-1", protocol: "socks5", host: "10.0.0.31", port: 443, status: "active" },
+    { id: 32, name: "PoolB-2", protocol: "socks5", host: "10.0.0.32", port: 443, status: "active" },
+    { id: 33, name: "PoolB-3", protocol: "socks5", host: "10.0.0.33", port: 443, status: "active" },
+  ];
+  const autoPoolUpload2 = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: poolBatchIds, config: autoPoolConfig }),
+  });
+  const autoPoolData2 = await autoPoolUpload2.json();
+  assert.equal(autoPoolUpload2.status, 200);
+  assert.equal(autoPoolData2.proxyPoolRefreshed, true);
+  assert.equal(autoPoolData2.proxyPoolCount, 3);
+  assert.deepEqual(
+    uploadedAccounts.map((account) => account.proxy_id),
+    [31, 32, 33],
+    "next batch should automatically pull the replaced proxy pool without reconfiguring",
+  );
+
   const legacyUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
     method: "POST",
     headers,
@@ -665,7 +792,20 @@ try {
     }),
   });
   assert.equal(legacyUploadResponse.status, 200, await legacyUploadResponse.text());
-  assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "session", "旧配置未填写时应使用 Sub2API 的推荐默认值");
+  assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "off", "旧配置未填写时应默认关闭指纹收敛 off");
+  assert.equal(uploadedAccounts[0].credentials.auth_mode, "oauth", "上传凭据应带有 auth_mode=oauth");
+  assert.equal(Object.hasOwn(uploadedAccounts[0].credentials, "organization_id"), false, "上传凭据不应带多余的 organization_id");
+  assert.equal(uploadedAccounts[0].concurrency, 30, "并发数留空时应使用默认值 30，而不是导入文件里的旧值");
+  assert.equal(uploadedAccounts[0].priority, 1);
+  assert.equal(uploadedAccounts[0].rate_multiplier, 1);
+  assert.equal(uploadedAccounts[0].group_rate_multiplier, 1);
+  assert.equal(uploadedAccounts[0].auto_pause_on_expired, true);
+  assert.equal(Object.hasOwn(uploadedAccounts[0], "load_factor"), false, "负载因子留空时不应写入");
+  assert.equal(uploadedAccounts[0].extra.openai_request_timezone, "America/Los_Angeles");
+  assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "privacy_mode"), false, "privacy_mode 是后端执行结果，不应由上传方预设");
+  assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "openai_oauth_responses_websockets_v2_mode"), false, "不应硬编码关闭 websockets_v2");
+  assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "openai_oauth_responses_websockets_v2_enabled"), false);
+  assert.equal(uploadedAccounts[0].extra.openai_long_context_billing_enabled, false);
 
   const disabledFingerprintUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
     method: "POST",
@@ -687,6 +827,481 @@ try {
     }),
   });
   assert.equal(invalidFingerprintUploadResponse.status, 400, await invalidFingerprintUploadResponse.text());
+
+  uploadedAccounts = [];
+  const autoUploadBatchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      text: "auto-upload-new@example.com----auto-pass-123----JBSWY3DPEHPK3PXP\naccount-profile@example.com",
+      autoUploadSub2Api: true,
+      sub2apiConfig: {
+        baseUrl: sub2apiUrl,
+        adminApiKey: "test-admin-key",
+        groupIds: ["7"],
+        codexFingerprintMode: "session",
+      },
+    }),
+  });
+  const autoUploadBatchText = await autoUploadBatchResponse.text();
+  assert.equal(autoUploadBatchResponse.status, 201, autoUploadBatchText);
+  const autoUploadBatch = JSON.parse(autoUploadBatchText);
+  assert.equal(autoUploadBatch.created, 1);
+  assert.equal(autoUploadBatch.updated, 1);
+  const autoUploadNewJob = autoUploadBatch.jobs.find((item) => item.email === "auto-upload-new@example.com");
+  const autoUploadExistingJob = autoUploadBatch.jobs.find((item) => item.email === "account-profile@example.com");
+  assert.ok(autoUploadNewJob);
+  assert.equal(autoUploadExistingJob.autoUploadSub2Api, false, "已有账号不应挂载新建自动上传");
+  const autoUploadedJob = await waitForJob(
+    headers,
+    autoUploadNewJob.id,
+    (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
+  );
+  assert.equal(autoUploadedJob.autoUploadSub2Api, false);
+  assert.equal(autoUploadedJob.autoUploadError, null);
+  assert.equal(uploadedAccounts.length, 1);
+  assert.equal(uploadedAccounts[0].credentials.email, "auto-upload-new@example.com");
+  assert.deepEqual(uploadedAccounts[0].group_ids, [7]);
+  const autoUploadMetaText = await fs.readFile(path.join(outputRoot, autoUploadNewJob.id, "job-meta.json"), "utf8");
+  assert.doesNotMatch(autoUploadMetaText, /test-admin-key/, "管理员 API Key 不得写入 job-meta.json");
+
+  // Relogin auto-upload: when account already exists in Sub2API, update in-place instead of duplicating
+  uploadedAccounts = [];
+  updatedRemoteAccounts.clear();
+  clearedRemoteAccountIds.clear();
+  scheduledRemoteAccounts.clear();
+  remoteErrorAccounts = [{
+    id: 901,
+    platform: "openai",
+    status: "error",
+    group_ids: [7],
+    concurrency: 10,
+    priority: 5,
+    rate_multiplier: 2,
+    credentials: { email: "auto-upload-new@example.com", access_token: "old-token" },
+    extra: {
+      email: "auto-upload-new@example.com",
+      codex_7d_used_percent: 42,
+      openai_long_context_billing_enabled: true,
+      openai_request_timezone: "Asia/Tokyo",
+      privacy_mode: "training_off",
+    },
+  }];
+  const reloginAutoUploadResponse = await fetch(`${baseUrl}/api/jobs/${autoUploadNewJob.id}/relogin`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      autoUploadSub2Api: true,
+      sub2apiConfig: {
+        baseUrl: sub2apiUrl,
+        adminApiKey: "test-admin-key",
+        groupIds: ["7"],
+        codexFingerprintMode: "session",
+      },
+    }),
+  });
+  assert.equal(reloginAutoUploadResponse.status, 200, await reloginAutoUploadResponse.text());
+  const reloginAutoUploadedJob = await waitForJob(
+    headers,
+    autoUploadNewJob.id,
+    (value) => value.status === "completed" && value.attempt >= 2 && value.autoUploadStatus === "uploaded",
+  );
+  assert.equal(reloginAutoUploadedJob.autoUploadSub2Api, false);
+  assert.equal(uploadedAccounts.length, 0, "Sub2API 已有该账号时重登应走覆盖更新而非重复新建");
+  assert.equal(updatedRemoteAccounts.has(901), true);
+  const autoUpdatedRemote = updatedRemoteAccounts.get(901);
+  assert.equal(autoUpdatedRemote.extra.codex_7d_used_percent, 42, "覆盖更新应保留原有远程用量字段");
+  assert.equal(autoUpdatedRemote.extra.privacy_mode, "training_off", "覆盖更新应保留后端写回的隐私状态");
+  assert.equal(Object.hasOwn(autoUpdatedRemote, "group_ids"), false, "覆盖更新不应改动远程分组");
+  assert.equal(autoUpdatedRemote.concurrency, 30, "自动上传应给已有账号套用默认并发数");
+  assert.equal(autoUpdatedRemote.priority, 1);
+  assert.equal(autoUpdatedRemote.rate_multiplier, 1);
+  assert.equal(autoUpdatedRemote.group_rate_multiplier, 1);
+  assert.equal(autoUpdatedRemote.auto_pause_on_expired, true);
+  assert.equal(Object.hasOwn(autoUpdatedRemote, "load_factor"), false, "负载因子留空时不应写入");
+  assert.equal(autoUpdatedRemote.extra.openai_long_context_billing_enabled, false);
+  assert.equal(autoUpdatedRemote.extra.openai_request_timezone, "America/Los_Angeles");
+  assert.equal(autoUpdatedRemote.extra.codex_fingerprint_mode, "session", "设置里填写的值应优先于默认值");
+  assert.equal(clearedRemoteAccountIds.has(901), true);
+  assert.equal(scheduledRemoteAccounts.get(901), true);
+  remoteErrorAccounts = [];
+  updatedRemoteAccounts.clear();
+  clearedRemoteAccountIds.clear();
+  scheduledRemoteAccounts.clear();
+
+  const deleteAutoUploadResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [autoUploadNewJob.id] }),
+  });
+  assert.equal(deleteAutoUploadResponse.status, 200, await deleteAutoUploadResponse.text());
+
+  // Free plan guard: relogin automatically up to 3 times; upload once non-free, skip if still free after 3 relogins
+  uploadedAccounts = [];
+  const freeBatchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      text: [
+        "free-then-business@example.com----pass-123----JBSWY3DPEHPK3PXP",
+        "always-free@example.com----pass-456----JBSWY3DPEHPK3PXP",
+      ].join("\n"),
+      autoUploadSub2Api: true,
+      sub2apiConfig: {
+        baseUrl: sub2apiUrl,
+        adminApiKey: "test-admin-key",
+        groupIds: ["7"],
+        codexFingerprintMode: "session",
+      },
+    }),
+  });
+  const freeBatchText = await freeBatchResponse.text();
+  assert.equal(freeBatchResponse.status, 201, freeBatchText);
+  const freeBatch = JSON.parse(freeBatchText);
+  const freeThenBizJob = freeBatch.jobs.find((item) => item.email === "free-then-business@example.com");
+  const alwaysFreeJob = freeBatch.jobs.find((item) => item.email === "always-free@example.com");
+  assert.ok(freeThenBizJob);
+  assert.ok(alwaysFreeJob);
+
+  const freeThenBizDone = await waitForJob(
+    headers,
+    freeThenBizJob.id,
+    (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
+  );
+  assert.equal(freeThenBizDone.attempt, 3, "前两次 free 应触发 2 次自动重登，第 3 次拿到 business 后上传");
+  assert.equal(freeThenBizDone.planType, "self_serve_business_prolite");
+  assert.equal(freeThenBizDone.freePlanReloginCount, 0);
+
+  const alwaysFreeDone = await waitForJob(
+    headers,
+    alwaysFreeJob.id,
+    (value) => value.status === "completed" && value.autoUploadStatus === "skipped",
+  );
+  assert.equal(alwaysFreeDone.attempt, 4, "初始 1 次 + 最多自动重登 3 次 = 总计 4 次尝试");
+  assert.equal(alwaysFreeDone.freePlanReloginCount, 3);
+  assert.equal(alwaysFreeDone.planType, "free");
+  assert.match(alwaysFreeDone.prompt, /已自动重登 3 次仍为 free 账号/);
+  assert.equal(uploadedAccounts.length, 1, "只应上传拿到 business 的账号，不应上传 always-free");
+  assert.equal(uploadedAccounts[0].credentials.email, "free-then-business@example.com");
+
+  const manualUploadAlwaysFree = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      ids: [alwaysFreeJob.id],
+      config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"] },
+    }),
+  });
+  assert.equal(manualUploadAlwaysFree.status, 409, "已重登 3 次仍为 free 的账号应阻止手动直接上传");
+
+  const deleteFreeBatchResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [freeThenBizJob.id, alwaysFreeJob.id] }),
+  });
+  assert.equal(deleteFreeBatchResponse.status, 200, await deleteFreeBatchResponse.text());
+
+  // Direct Sub2API proxy-pool login: round-robin 1-to-1 proxy assignment at login + exact same proxy_id on upload + failover
+  uploadedAccounts = [];
+  uploadedAccountsByEmail.clear();
+  mockSub2ApiProxies = [
+    { id: 51, name: "10.0.0.51", protocol: "socks5", host: "10.0.0.51", port: 443, username: "pooluser51", password: "secret-pool-password-51", status: "active" },
+    { id: 52, name: "10.0.0.52", protocol: "socks5", host: "10.0.0.52", port: 443, username: "pooluser52", password: "secret-pool-password-52", status: "active" },
+  ];
+  const loginPoolConfig = {
+    baseUrl: sub2apiUrl,
+    adminApiKey: "test-admin-key",
+    groupIds: ["7"],
+    proxyPoolMode: "auto_all",
+    useProxyPoolForLogin: true,
+    codexFingerprintMode: "session",
+  };
+  const loginPoolBatchRes = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      text: [
+        "login-pool-1@example.com----pass-1----JBSWY3DPEHPK3PXP",
+        "login-pool-2@example.com----pass-2----JBSWY3DPEHPK3PXP",
+        "login-pool-3@example.com----pass-3----JBSWY3DPEHPK3PXP",
+      ].join("\n"),
+      autoUploadSub2Api: true,
+      sub2apiConfig: loginPoolConfig,
+    }),
+  });
+  const loginPoolBatchText = await loginPoolBatchRes.text();
+  assert.equal(loginPoolBatchRes.status, 201, loginPoolBatchText);
+  const loginPoolBatch = JSON.parse(loginPoolBatchText);
+  assert.equal(loginPoolBatch.proxyPoolRefreshed, true);
+  assert.equal(loginPoolBatch.proxyPoolCount, 2);
+  assert.equal(loginPoolBatch.proxyPoolLoginEnabled, true);
+  const poolLoginJobs = [
+    "login-pool-1@example.com",
+    "login-pool-2@example.com",
+    "login-pool-3@example.com",
+  ].map((email) => loginPoolBatch.jobs.find((item) => item.email === email));
+  const poolLoginDone = await Promise.all(
+    poolLoginJobs.map((item) => waitForJob(
+      headers,
+      item.id,
+      (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
+    )),
+  );
+  const expectedPoolOrder = [
+    { id: 51, label: "10.0.0.51", host: "10.0.0.51:443" },
+    { id: 52, label: "10.0.0.52", host: "10.0.0.52:443" },
+    { id: 51, label: "10.0.0.51", host: "10.0.0.51:443" },
+  ];
+  for (let i = 0; i < poolLoginDone.length; i += 1) {
+    const doneJob = poolLoginDone[i];
+    const expected = expectedPoolOrder[i];
+    assert.equal(doneJob.sub2apiProxyId, expected.id, `账号 #${i + 1} 应按序分配到代理 #${expected.id}`);
+    assert.equal(doneJob.sub2apiProxyLabel, expected.label);
+    const jobLogsPayload = await fetch(`${baseUrl}/api/jobs/${doneJob.id}/logs`, { headers }).then((res) => res.json());
+    assert.match(jobLogsPayload.logs, new RegExp(`\\[mock-login-proxy\\] protocol=socks5h: host=${expected.host.replace(/\./g, "\\.")}`));
+    assert.doesNotMatch(jobLogsPayload.logs, /secret-pool-password-/, "代理密码不得泄露到任务日志");
+    assert.doesNotMatch(JSON.stringify(doneJob), /secret-pool-password-/, "代理密码不得泄露到任务接口");
+    const metaText = await fs.readFile(path.join(outputRoot, doneJob.id, "job-meta.json"), "utf8");
+    assert.doesNotMatch(metaText, /secret-pool-password-/, "代理密码不得写入 job-meta.json");
+    const uploaded = uploadedAccountsByEmail.get(doneJob.email);
+    assert.ok(uploaded, `${doneJob.email} 应已自动上传至 Sub2API`);
+    assert.equal(uploaded.proxy_id, expected.id, "上传 Sub2API 时必须绑定与登录阶段完全一致的 proxy_id");
+  }
+
+  // Sticky IP on relogin: relogging accounts whose assigned proxy is still active must keep their original IP
+  uploadedAccountsByEmail.clear();
+  const stickyReloginRes = await fetch(`${baseUrl}/api/jobs/relogin-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      ids: [poolLoginDone[0].id, poolLoginDone[1].id],
+      proxyUrl: "",
+      autoUploadSub2Api: true,
+      sub2apiConfig: loginPoolConfig,
+    }),
+  });
+  assert.equal(stickyReloginRes.status, 200, await stickyReloginRes.text());
+  const [stickyDone1, stickyDone2] = await Promise.all([
+    waitForJob(headers, poolLoginDone[0].id, (v) => v.status === "completed" && v.attempt >= 2 && v.autoUploadStatus === "uploaded"),
+    waitForJob(headers, poolLoginDone[1].id, (v) => v.status === "completed" && v.attempt >= 2 && v.autoUploadStatus === "uploaded"),
+  ]);
+  assert.equal(stickyDone1.sub2apiProxyId, 51, "重登时原代理仍在线，必须沿用原代理 #51，不能重新分配");
+  assert.equal(stickyDone2.sub2apiProxyId, 52, "重登时原代理仍在线，必须沿用原代理 #52，不能重新分配");
+  assert.equal(uploadedAccountsByEmail.get("login-pool-1@example.com")?.proxy_id, 51);
+  assert.equal(uploadedAccountsByEmail.get("login-pool-2@example.com")?.proxy_id, 52);
+  const stickyLog1 = await fetch(`${baseUrl}/api/jobs/${stickyDone1.id}/logs`, { headers }).then((res) => res.json());
+  assert.match(stickyLog1.logs, /沿用原 Sub2API 代理 10\.0\.0\.51 \/ #51/);
+
+  // Relogin when old proxy was removed from Sub2API pool: automatically allocates a new live proxy
+  uploadedAccountsByEmail.clear();
+  mockSub2ApiProxies = [
+    { id: 61, name: "10.0.0.61", protocol: "socks5", host: "10.0.0.61", port: 443, username: "pooluser61", password: "secret-pool-password-61", status: "active" },
+    { id: 62, name: "10.0.0.62", protocol: "socks5", host: "10.0.0.62", port: 443, username: "pooluser62", password: "secret-pool-password-62", status: "active" },
+  ];
+  const rotatedPoolReloginRes = await fetch(`${baseUrl}/api/jobs/${poolLoginDone[0].id}/relogin`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      proxyUrl: "",
+      autoUploadSub2Api: true,
+      sub2apiConfig: loginPoolConfig,
+    }),
+  });
+  assert.equal(rotatedPoolReloginRes.status, 200, await rotatedPoolReloginRes.text());
+  const rotatedDone = await waitForJob(
+    headers,
+    poolLoginDone[0].id,
+    (v) => v.status === "completed" && v.attempt >= 3 && v.autoUploadStatus === "uploaded",
+  );
+  assert.equal(rotatedDone.sub2apiProxyId, 61, "原代理已从代理池下线后，重登应自动分配新池节点 #61");
+  assert.equal(uploadedAccountsByEmail.get("login-pool-1@example.com")?.proxy_id, 61);
+  mockSub2ApiProxies = [
+    { id: 51, name: "10.0.0.51", protocol: "socks5", host: "10.0.0.51", port: 443, username: "pooluser51", password: "secret-pool-password-51", status: "active" },
+    { id: 52, name: "10.0.0.52", protocol: "socks5", host: "10.0.0.52", port: 443, username: "pooluser52", password: "secret-pool-password-52", status: "active" },
+  ];
+
+  // Proxy-pool failover: when assigned pool node hits risk control, automatically switch to next node and bind the working node
+  // 使用独立节点，避免风控后的暂停状态影响后面沿用 #51/#52 的断言。
+  const stickyPoolProxies = mockSub2ApiProxies;
+  mockSub2ApiProxies = [poolProxy(71, "10.0.0.71"), poolProxy(72, "10.0.0.72")];
+  const failoverRes = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      email: "login-pool-failover@example.com",
+      password: "pass-failover",
+      totpSecret: "JBSWY3DPEHPK3PXP",
+      autoUploadSub2Api: true,
+      sub2apiConfig: loginPoolConfig,
+    }),
+  });
+  const failoverText = await failoverRes.text();
+  assert.equal(failoverRes.status, 201, failoverText);
+  const failoverCreated = JSON.parse(failoverText).job;
+  const initialProxyId = failoverCreated.sub2apiProxyId;
+  assert.ok([71, 72].includes(initialProxyId));
+  const failoverDone = await waitForJob(
+    headers,
+    failoverCreated.id,
+    (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
+  );
+  const switchedProxyId = initialProxyId === 71 ? 72 : 71;
+  assert.equal(failoverDone.sub2apiProxyId, switchedProxyId, "触发风控后应自动切换至代理池下一个节点完成登录");
+  assert.equal(
+    uploadedAccountsByEmail.get("login-pool-failover@example.com")?.proxy_id,
+    switchedProxyId,
+    "切换节点成功后上传 Sub2API 应绑定最终登录成功的 proxy_id",
+  );
+
+  // 代理检测失败：自动换新代理，并在暂停期内不再分配失败节点（10.9.* 在 mock 中一律检测失败）
+  const poolCheckJobIds = [];
+  const createPoolJobs = async (emails, extra = {}) => {
+    const response = await fetch(`${baseUrl}/api/jobs/batch`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: emails.map((email) => `${email}----pass-check----JBSWY3DPEHPK3PXP`).join("\n"),
+        autoUploadSub2Api: true,
+        sub2apiConfig: loginPoolConfig,
+        ...extra,
+      }),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 201, text);
+    const created = JSON.parse(text).jobs;
+    poolCheckJobIds.push(...created.map((item) => item.id));
+    return emails.map((email) => created.find((item) => item.email === email));
+  };
+  const readJobLogs = async (id) => (await fetch(`${baseUrl}/api/jobs/${id}/logs`, { headers }).then((res) => res.json())).logs;
+  const poolUploaded = (value) => value.status === "completed" && value.autoUploadStatus === "uploaded";
+
+  mockSub2ApiProxies = [poolProxy(81, "10.9.0.81"), poolProxy(82, "10.0.0.82"), poolProxy(83, "10.0.0.83")];
+  const [checkFailCreated] = await createPoolJobs(["login-pool-check@example.com"]);
+  assert.equal(checkFailCreated.sub2apiProxyId, 81);
+  const checkFailDone = await waitForJob(headers, checkFailCreated.id, poolUploaded);
+  assert.equal(checkFailDone.sub2apiProxyId, 82, "检测失败后应换用代理池中的下一个代理");
+  assert.equal(uploadedAccountsByEmail.get("login-pool-check@example.com")?.proxy_id, 82);
+  assert.match(await readJobLogs(checkFailCreated.id), /10\.9\.0\.81 \(#81\) 检测失败，已排到队尾并暂停使用 10 分钟；已自动切换至 10\.0\.0\.82 \(#82\)/);
+
+  const afterPause = await createPoolJobs([1, 2, 3, 4].map((n) => `login-pool-after-${n}@example.com`));
+  assert.deepEqual(afterPause.map((item) => item.sub2apiProxyId), [83, 82, 83, 82], "暂停期内新任务应跳过失败代理");
+  await Promise.all(afterPause.map((item) => waitForJob(headers, item.id, poolUploaded)));
+
+  remoteErrorAccounts = [{
+    id: 953,
+    platform: "openai",
+    status: "active",
+    proxy_id: 81,
+    credentials: { email: "login-pool-bound@example.com" },
+    extra: { email: "login-pool-bound@example.com" },
+  }];
+  const [boundCreated] = await createPoolJobs(["login-pool-bound@example.com"]);
+  assert.ok([82, 83].includes(boundCreated.sub2apiProxyId), "账号原本绑定的代理处于暂停期时也应换用其他代理");
+  await waitForJob(headers, boundCreated.id, poolUploaded);
+  assert.equal(updatedRemoteAccounts.get(953).proxy_id, boundCreated.sub2apiProxyId, "Sub2API 绑定应同步为实际登录代理");
+  remoteErrorAccounts = [];
+  updatedRemoteAccounts.clear();
+  clearedRemoteAccountIds.clear();
+  scheduledRemoteAccounts.clear();
+
+  // 前 20 个任务占满并发，第 21 个在排队期间其代理被测出故障，启动前就应换掉
+  mockSub2ApiProxies = [poolProxy(91, "10.9.0.91"), poolProxy(92, "10.0.0.92")];
+  const queuedPoolJobs = await createPoolJobs(
+    Array.from({ length: 21 }, (_, index) => `login-pool-slow-${index + 1}@example.com`),
+  );
+  const waitingJob = queuedPoolJobs[20];
+  const waitingDone = await waitForJob(headers, waitingJob.id, poolUploaded, waitingJob.email);
+  assert.equal(waitingDone.sub2apiProxyId, 92);
+  const waitingLogs = await readJobLogs(waitingJob.id);
+  assert.match(waitingLogs, /原分配代理 10\.9\.0\.91 \(#91\) 近期检测失败，暂停使用中；启动前已换为 10\.0\.0\.92 \(#92\)/);
+  assert.doesNotMatch(waitingLogs, /host=10\.9\.0\.91/, "排队任务不应再用已暂停的代理启动");
+  await Promise.all(queuedPoolJobs.map((item) => waitForJob(headers, item.id, poolUploaded, item.email)));
+
+  mockSub2ApiProxies = [poolProxy(94, "10.9.0.94"), poolProxy(95, "10.9.0.95")];
+  const [allBadCreated] = await createPoolJobs(["login-pool-all-bad@example.com"]);
+  const allBadFailed = await waitForJob(headers, allBadCreated.id, (value) => value.status === "failed");
+  assert.match(allBadFailed.lastError, /代理检测失败：HTTP 403；Sub2API 代理池中没有其他可用的代理节点/);
+  assert.equal(
+    ((await readJobLogs(allBadCreated.id)).match(/\[mock-login-proxy\]/g) || []).length,
+    2,
+    "代理全部检测失败时每个代理只试一次，不应反复循环",
+  );
+
+  const [manualProxyCreated] = await createPoolJobs(["login-pool-manual@example.com"], {
+    autoUploadSub2Api: false,
+    sub2apiConfig: null,
+    proxyUrl: "http://user:secret-pool-password-manual@10.9.0.99:8080",
+  });
+  const manualProxyFailed = await waitForJob(headers, manualProxyCreated.id, (value) => value.status === "failed");
+  assert.match(manualProxyFailed.lastError, /代理检测失败：HTTP 403；.*请更换代理配置后重试/);
+
+  const deletePoolCheckResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: poolCheckJobIds }),
+  });
+  assert.equal(deletePoolCheckResponse.status, 200, await deletePoolCheckResponse.text());
+  mockSub2ApiProxies = stickyPoolProxies;
+
+  // Strict IP consistency: fail fast (HTTP 502) instead of silently falling back to local direct IP when proxy pool is empty
+  const savedProxies = mockSub2ApiProxies;
+  mockSub2ApiProxies = [];
+  const emptyPoolRes = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      email: "login-pool-empty@example.com",
+      password: "pass-empty",
+      sub2apiConfig: loginPoolConfig,
+    }),
+  });
+  assert.equal(emptyPoolRes.status, 502, "代理池为空时应阻止静默直连登录并返回 502");
+  assert.match(await emptyPoolRes.text(), /已阻止直连登录/);
+  mockSub2ApiProxies = savedProxies;
+
+  // Remote Sub2API proxy_id lookup: even if local job has no sub2apiProxyId, relogin reuses the remote proxy_id already bound on Sub2API
+  remoteErrorAccounts = [{
+    id: 952,
+    platform: "openai",
+    status: "active",
+    proxy_id: 52,
+    group_ids: [7],
+    credentials: { email: "login-pool-remote-sticky@example.com" },
+    extra: { email: "login-pool-remote-sticky@example.com" },
+  }];
+  const remoteStickyRes = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      email: "login-pool-remote-sticky@example.com",
+      password: "pass-remote",
+      totpSecret: "JBSWY3DPEHPK3PXP",
+      autoUploadSub2Api: true,
+      sub2apiConfig: loginPoolConfig,
+    }),
+  });
+  const remoteStickyText = await remoteStickyRes.text();
+  assert.equal(remoteStickyRes.status, 201, remoteStickyText);
+  const remoteStickyCreated = JSON.parse(remoteStickyText).job;
+  assert.equal(remoteStickyCreated.sub2apiProxyId, 52, "应优先沿用 Sub2API 远程已绑定的 proxy_id #52");
+  await waitForJob(
+    headers,
+    remoteStickyCreated.id,
+    (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
+  );
+  const remoteStickyLogs = await fetch(`${baseUrl}/api/jobs/${remoteStickyCreated.id}/logs`, { headers }).then((r) => r.json());
+  assert.match(remoteStickyLogs.logs, /\[mock-login-proxy\] protocol=socks5h: host=10\.0\.0\.52:443/);
+  remoteErrorAccounts = [];
+  updatedRemoteAccounts.clear();
+  clearedRemoteAccountIds.clear();
+  scheduledRemoteAccounts.clear();
+
+  const deleteLoginPoolResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [...poolLoginJobs.map((item) => item.id), failoverCreated.id, remoteStickyCreated.id] }),
+  });
+  assert.equal(deleteLoginPoolResponse.status, 200, await deleteLoginPoolResponse.text());
 
   const mailApiUrl = `${baseUrl}/api/bootstrap`;
   const sourceLines = [
@@ -876,6 +1491,7 @@ try {
     (value) => value.status === "completed" && value.attempt > monitorJob.attempt && value.autoRepairLastError,
   );
   assert.equal(Object.hasOwn(updatedRemoteAccounts.get(91), "status"), false);
+  assert.equal(Object.hasOwn(updatedRemoteAccounts.get(91), "concurrency"), false, "巡检自动修复不应改动账号的并发数");
   assert.equal(remoteErrorAccounts[0].status, "active", "the mock simulates clear-error partially restoring status before failing");
   assert.equal(scheduledRemoteAccounts.has(91), false, "scheduling must remain disabled until error cleanup succeeds");
 
@@ -940,6 +1556,81 @@ try {
   const blockedCheck = JSON.parse(blockedCheckText);
   assert.equal(blockedCheck.result.started, 0);
   assert.equal(blockedCheck.result.blocked, 1);
+
+  // Multi-pool Sub2API monitor: configure multiple named pools and inspect across all enabled pools
+  const multiMonitorSaveRes = await fetch(`${baseUrl}/api/sub2api/monitor`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      profiles: [
+        {
+          id: "pool-a",
+          name: "主力池",
+          enabled: true,
+          config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"], codexFingerprintMode: "off" },
+        },
+        {
+          id: "pool-b",
+          name: "备用池",
+          enabled: true,
+          config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["8"], codexFingerprintMode: "device" },
+        },
+        {
+          id: "pool-disabled",
+          name: "未启用池",
+          enabled: false,
+          config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["8"] },
+        },
+      ],
+      config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"] },
+    }),
+  });
+  const multiMonitorText = await multiMonitorSaveRes.text();
+  assert.equal(multiMonitorSaveRes.status, 200, multiMonitorText);
+  const multiMonitorSaved = JSON.parse(multiMonitorText);
+  assert.equal(multiMonitorSaved.enabled, true);
+  assert.equal(multiMonitorSaved.poolCount, 2);
+  assert.deepEqual(multiMonitorSaved.pools.map((p) => p.id), ["pool-a", "pool-b"]);
+  assert.deepEqual(multiMonitorSaved.pools.map((p) => p.name), ["主力池", "备用池"]);
+
+  const multiMonitorGetRes = await fetch(`${baseUrl}/api/sub2api/monitor`, { headers });
+  const multiMonitorGet = await multiMonitorGetRes.json();
+  assert.equal(multiMonitorGet.poolCount, 2);
+  assert.equal(multiMonitorGet.pools.length, 2);
+
+  remoteErrorAccounts = [
+    {
+      id: 92,
+      name: "oauth---monitor-banned@example.com",
+      platform: "openai",
+      type: "oauth",
+      status: "error",
+      error_message: "token invalid",
+      credentials: { email: "monitor-banned@example.com" },
+      group_ids: [7],
+    },
+    {
+      id: 93,
+      name: "oauth---pool-b-missing@example.com",
+      platform: "openai",
+      type: "oauth",
+      status: "error",
+      error_message: "token expired",
+      credentials: { email: "pool-b-missing@example.com" },
+      group_ids: [8],
+    },
+  ];
+  const multiCheckRes = await fetch(`${baseUrl}/api/sub2api/monitor/check`, {
+    method: "POST",
+    headers,
+  });
+  const multiCheckText = await multiCheckRes.text();
+  assert.equal(multiCheckRes.status, 200, multiCheckText);
+  const multiCheck = JSON.parse(multiCheckText);
+  assert.equal(multiCheck.result.pools, 2);
+  assert.equal(multiCheck.result.blocked, 1, "主力池应匹配并跳过已阻断账号 #92");
+  assert.equal(multiCheck.result.missingTask, 1, "备用池应巡检到分组 8 中本地无任务的账号 #93");
+  remoteErrorAccounts = [];
 
   const directRiskResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -1024,6 +1715,31 @@ try {
   );
   assert.match(proxyConnectionAlwaysFailed.lastError || "", /连续失败 20 次/);
 
+  // Cross-page failed filter & delete-failed in Auth workspace
+  const authFailedPage = await (await fetch(`${baseUrl}/api/jobs?page=1&statusFilter=failed`, { headers })).json();
+  assert.ok(authFailedPage.filterCounts.all === 27, `expected 27 total auth jobs, got ${authFailedPage.filterCounts.all}`);
+  assert.ok(authFailedPage.filterCounts.failed >= 3, "跨页筛选失败应统计全部页的失败/阻断任务");
+  assert.equal(authFailedPage.pagination.total, authFailedPage.filterCounts.failed);
+  const failedEmailSet = new Set(authFailedPage.selection.map((item) => item.email));
+  assert.equal(failedEmailSet.has("proxy-risk-always@example.com"), true);
+  assert.equal(failedEmailSet.has("proxy-connection-always@example.com"), true);
+  assert.equal(failedEmailSet.has("monitor-banned@example.com"), true);
+
+  const authDeleteFailedRes = await fetch(`${baseUrl}/api/jobs/delete-failed`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      emails: [
+        "proxy-risk-always@example.com",
+        "proxy-connection-always@example.com",
+        "proxy-risk-retry@example.com",
+      ],
+    }),
+  });
+  const authDeleteFailed = await authDeleteFailedRes.json();
+  assert.equal(authDeleteFailedRes.status, 200);
+  assert.equal(authDeleteFailed.deleted, 2, "一键清理失败应只删除失败账号，保留已完成的 proxy-risk-retry");
+
   const deleteResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
     method: "POST",
     headers,
@@ -1034,9 +1750,7 @@ try {
       wrongEmailOtpJobId,
       ...batch.jobs.map((item) => item.id),
       proxyRetryCreated.job.id,
-      proxyAlwaysCreated.job.id,
       proxyConnectionCreated.job.id,
-      proxyConnectionAlwaysCreated.job.id,
       directRiskCreated.job.id,
       bannedJobId,
       manualPhoneJobId,
@@ -1049,7 +1763,7 @@ try {
     throw new Error(`delete request failed with HTTP ${deleteResponse.status}: ${await deleteResponse.text()}`);
   }
   const deleted = await deleteResponse.json();
-  assert.equal(deleted.deleted, 27);
+  assert.equal(deleted.deleted, 25);
 
   const finalPage = await (await fetch(`${baseUrl}/api/jobs`, { headers })).json();
   assert.equal(finalPage.pagination.total, 0);
@@ -1077,10 +1791,15 @@ async function waitForJson(url) {
   throw new Error(`console did not start at ${url}`);
 }
 
-async function waitForJob(headers, jobId, predicate) {
+function poolProxy(id, host) {
+  return { id, name: host, protocol: "socks5", host, port: 443, username: `pooluser${id}`, password: `secret-pool-password-${id}`, status: "active" };
+}
+
+// 任务超过一页（20 条）时传入 email，按邮箱查询，避免目标落在后面的页。
+async function waitForJob(headers, jobId, predicate, email = "") {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    const response = await fetch(`${baseUrl}/api/jobs`, { headers });
+    const response = await fetch(`${baseUrl}/api/jobs?search=${encodeURIComponent(email)}`, { headers });
     assert.equal(response.status, 200);
     const page = await response.json();
     const job = page.jobs.find((item) => item.id === jobId);

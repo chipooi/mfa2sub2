@@ -25,26 +25,44 @@ try {
   }
 
   if (args.setupTotp) {
-    const secret = "NB2W45DFOIZAQWER";
+    if (args.email?.startsWith("mfa-deactivated-")) {
+      console.error('[error] HTTP 403: { "error": { "message": "You do not have an account because it has been deleted or deactivated.", "code": "account_deactivated" } }');
+      process.exitCode = 1;
+      return;
+    }
+    const secret = args.resetTotp ? "ONSWG4TFOQQHEZLTMV2A" : "NB2W45DFOIZAQWER";
     const reusingCheckpoint = Boolean(args.resumeCheckpoint && await fileExists(args.resumeCheckpoint));
     if (reusingCheckpoint) {
       const checkpoint = JSON.parse(await fs.readFile(args.resumeCheckpoint, "utf8"));
       console.log(`[2fa] Reusing verified login checkpoint from ${checkpoint.stage}.`);
     }
+    if (args.resetTotp) {
+      console.log("[2fa-reset-disabling] Removing 1 existing TOTP factor(s) before enrolling a new 2FA key.");
+      console.log("[2fa-reset-disabled] Existing TOTP 2FA removed; creating a new 2FA key.");
+    }
     await fs.mkdir(path.dirname(args.totpResult), { recursive: true });
     await fs.writeFile(args.totpResult, `${JSON.stringify({
       version: 1,
       already_enabled: false,
+      reset: Boolean(args.resetTotp),
       activation_mode: "automatic",
       activation_succeeded: true,
+      activated_at: new Date().toISOString(),
+      logout_all_requested: Boolean(args.logoutAll),
+      logout_all_succeeded: Boolean(args.logoutAll),
+      logged_out_all_at: args.logoutAll ? new Date().toISOString() : null,
       email: args.email,
       secret,
       otpauth_uri: `otpauth://totp/OpenAI%3A${encodeURIComponent(args.email)}?secret=${secret}&issuer=OpenAI`,
     }, null, 2)}\n`, { mode: 0o600 });
     console.log("[2fa-setup-ready] 2FA key created; activating it automatically.");
     console.log("[2fa] Generated a current 6-digit activation code from the new 2FA key.");
-    console.log("[ok] 2FA setup activated");
-    if (reusingCheckpoint) {
+    if (args.logoutAll) {
+      console.log("[2fa-logout-all] Logging out of all devices after updating 2FA.");
+      console.log("[ok] Logged out of all devices");
+    }
+    console.log(args.resetTotp ? "[ok] 2FA reset activated" : "[ok] 2FA setup activated");
+    if (reusingCheckpoint && !args.logoutAll) {
       const checkpoint = JSON.parse(await fs.readFile(args.resumeCheckpoint, "utf8"));
       await fs.writeFile(args.resumeCheckpoint, `${JSON.stringify({
         ...checkpoint,
@@ -253,13 +271,66 @@ try {
     return;
   }
 
+  if (["free-then-business@example.com", "always-free@example.com"].includes(args.email)) {
+    const attemptPath = `${args.sub2apiOut}.free-plan-attempt`;
+    let attempt = 0;
+    try {
+      attempt = Number(await fs.readFile(attemptPath, "utf8")) || 0;
+    } catch {}
+    attempt += 1;
+    await fs.writeFile(attemptPath, String(attempt));
+    const planType = args.email === "free-then-business@example.com" && attempt >= 3
+      ? "self_serve_business_prolite"
+      : "free";
+    await writeCompleted(args.sub2apiOut, args.email, `plan-attempt-${attempt}`, { planType });
+    return;
+  }
+
+  if (args.email?.startsWith("login-pool-")) {
+    const rawProxy = process.env.CHATGPT_PROXY_URL || "";
+    if (!rawProxy) {
+      console.error("[error] missing CHATGPT_PROXY_URL for login-pool test");
+      process.exitCode = 1;
+      return;
+    }
+    const parsedProxy = new URL(rawProxy);
+    if (!parsedProxy.username || !parsedProxy.password) {
+      console.error("[error] missing proxy credentials in CHATGPT_PROXY_URL");
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`[mock-login-proxy] protocol=${parsedProxy.protocol} host=${parsedProxy.host}`);
+    if (parsedProxy.hostname.startsWith("10.9.")) {
+      console.error("[proxy-risk-retry] PROXY_CHECK_FAILED: 代理检测失败：HTTP 403");
+      process.exitCode = 1;
+      return;
+    }
+    if (args.email.startsWith("login-pool-slow-")) await new Promise((resolve) => setTimeout(resolve, 1_000));
+    if (args.email === "login-pool-failover@example.com") {
+      const attemptPath = `${args.sub2apiOut}.pool-failover-attempt`;
+      let attempt = 0;
+      try {
+        attempt = Number(await fs.readFile(attemptPath, "utf8")) || 0;
+      } catch {}
+      attempt += 1;
+      await fs.writeFile(attemptPath, String(attempt));
+      if (attempt === 1) {
+        console.error("[proxy-risk-retry] PROXY_RISK_CONTROL: simulated pool node risk");
+        process.exitCode = 1;
+        return;
+      }
+    }
+    await writeCompleted(args.sub2apiOut, args.email, `pool-${parsedProxy.hostname}`);
+    return;
+  }
+
   await writeCompleted(args.sub2apiOut, args.email);
 } finally {
   rl.close();
 }
 }
 
-async function writeCompleted(outputPath, email, tokenPrefix = "test") {
+async function writeCompleted(outputPath, email, tokenPrefix = "test", options = {}) {
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
   const account = {
     name: `oauth---${email}`,
@@ -270,6 +341,7 @@ async function writeCompleted(outputPath, email, tokenPrefix = "test") {
       chatgpt_account_id: `test-account-${email}`,
       email,
       id_token: `${tokenPrefix}-id-${email}`,
+      ...(options.planType ? { plan_type: options.planType } : {}),
       refresh_token: `${tokenPrefix}-refresh-${email}`,
     },
     extra: { email },
@@ -297,6 +369,8 @@ function parseArgs(argv) {
     else if (argv[index] === "--checkpoint") parsed.checkpoint = argv[++index];
     else if (argv[index] === "--resume-checkpoint") parsed.resumeCheckpoint = argv[++index];
     else if (argv[index] === "--setup-totp") parsed.setupTotp = true;
+    else if (argv[index] === "--reset-totp") parsed.resetTotp = true;
+    else if (argv[index] === "--logout-all") parsed.logoutAll = true;
     else if (argv[index] === "--totp-result") parsed.totpResult = argv[++index];
     else if (argv[index] === "--add-password") parsed.addPassword = true;
     else if (argv[index] === "--password-add-result") parsed.passwordAddResult = argv[++index];

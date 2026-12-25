@@ -177,7 +177,7 @@ export class TlsFingerprintTransport {
     throw new Error(
       canRotate
         ? `PROXY_RISK_CONTROL: 代理本次检测失败：${redactProxyError(lastError?.message || "未知错误")}`
-        : `代理检测失败：${redactProxyError(lastError?.message || "未知错误")}`,
+        : `PROXY_CHECK_FAILED: 代理检测失败：${redactProxyError(lastError?.message || "未知错误")}`,
     );
   }
 

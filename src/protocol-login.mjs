@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import { SUB2API_ACCOUNT_DEFAULTS, withSub2ApiExtraDefaults } from "./sub2api-defaults.mjs";
 import {
   browserIdentityForTlsProfile,
   shouldUseTlsTransport,
@@ -413,13 +414,16 @@ async function run() {
     }
     if (args.setupTotp) {
       const resultPath = path.resolve(args.totpResult || DEFAULT_TOTP_RESULT);
+      const resetTotp = Boolean(args.resetTotp);
+      const logoutAll = Boolean(args.logoutAll);
       const rl = readline.createInterface({ input, output });
       try {
         let client = null;
         let web = null;
+        let setupOutcome = null;
         let email = args.email || "";
         const checkpointPath = args.resumeCheckpoint ? path.resolve(args.resumeCheckpoint) : null;
-        if (checkpointPath) {
+        if (checkpointPath && !resetTotp) {
           try {
             const checkpoint = await readProtocolCheckpoint(checkpointPath);
             if (email && checkpoint.email.toLowerCase() !== email.toLowerCase()) {
@@ -444,12 +448,14 @@ async function run() {
         if (!email) throw new Error("Email is required");
         if (client) {
           try {
-            await setupChatgptTotp(client, {
+            setupOutcome = await setupChatgptTotp(client, {
               chatgptBase,
               email,
               rl,
               deviceId: web?.deviceId || client.jar.value("oai-did", `${chatgptBase}/`) || crypto.randomUUID(),
               resultPath,
+              resetTotp,
+              logoutAll,
             });
           } catch (error) {
             if (!isExpiredCheckpointError(error)) throw error;
@@ -459,7 +465,11 @@ async function run() {
         }
         if (!client) {
           client = new ProtocolClient({ verbose: args.verbose, transport });
-          console.log("[1/3] Sign in to verify the account before setting 2FA");
+          console.log(
+            resetTotp
+              ? "[1/3] Sign in to verify the account before resetting 2FA"
+              : "[1/3] Sign in to verify the account before setting 2FA",
+          );
           web = await loginChatgptWeb(client, {
             chatgptBase,
             authBase,
@@ -468,29 +478,38 @@ async function run() {
             password: process.env.CHATGPT_LOGIN_PASSWORD || "",
             totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
           });
-          await setupChatgptTotp(client, {
+          setupOutcome = await setupChatgptTotp(client, {
             chatgptBase,
             email,
             rl,
             deviceId: web.deviceId,
             resultPath,
+            resetTotp,
+            logoutAll,
           });
         }
-        console.log(
-          client.jar.has("__Secure-next-auth.session-token")
-            ? "[ok] ChatGPT web session cookie received"
-            : "[warn] ChatGPT session cookie not found; continue with auth cookies",
-        );
+        if (!setupOutcome?.loggedOutAll) {
+          console.log(
+            client.jar.has("__Secure-next-auth.session-token")
+              ? "[ok] ChatGPT web session cookie received"
+              : "[warn] ChatGPT session cookie not found; continue with auth cookies",
+          );
+        }
         if (checkpointPath) {
-          const saveCheckpoint = createCheckpointWriter(checkpointPath, {
-            client,
-            email,
-            chatgptBase,
-            authBase,
-            web,
-          });
-          await saveCheckpoint("email_verified", {});
-          console.log("[checkpoint] Updated verified login state after setting 2FA.");
+          if (setupOutcome?.loggedOutAll) {
+            await removeProtocolCheckpoint(checkpointPath);
+            console.log("[checkpoint] Removed login checkpoint after logging out of all devices.");
+          } else {
+            const saveCheckpoint = createCheckpointWriter(checkpointPath, {
+              client,
+              email,
+              chatgptBase,
+              authBase,
+              web,
+            });
+            await saveCheckpoint("email_verified", {});
+            console.log("[checkpoint] Updated verified login state after setting 2FA.");
+          }
         }
       } finally {
         rl.close();
@@ -822,32 +841,66 @@ function isNewPasswordPage(value) {
   }
 }
 
-async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resultPath }) {
+async function setupChatgptTotp(client, {
+  chatgptBase,
+  email,
+  rl,
+  deviceId,
+  resultPath,
+  resetTotp = false,
+  logoutAll = false,
+}) {
   console.log("[2/3] Check current 2FA status");
-  const enablePage = await client.follow(`${chatgptBase}/?action=enable&factor=totp`, {
-    referer: `${chatgptBase}/`,
-  });
-  const accessToken = extractChatgptAccessToken(enablePage.last?.text || "");
+  const accessToken = await fetchChatgptAccessToken(client, { chatgptBase });
   if (!accessToken) {
     throw new Error("TOTP_ACCESS_TOKEN_MISSING: Could not read the current ChatGPT access token");
   }
+  const accountId = extractChatgptAccountIdFromToken(accessToken);
 
   const infoUrl = `${chatgptBase}/backend-api/accounts/mfa_info`;
   const { data: currentInfo } = await client.getJson("GET", infoUrl, {
-    headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
+    headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId, accountId }, "/backend-api/accounts/mfa_info"),
     referer: `${chatgptBase}/`,
   });
-  if (hasEnabledTotp(currentInfo)) {
+  const wasEnabled = hasEnabledTotp(currentInfo);
+  if (wasEnabled && !resetTotp) {
     await writePrivateJson(resultPath, { version: 1, already_enabled: true, email });
     console.log("[2fa-already-enabled] This account already has TOTP 2FA enabled.");
-    return;
+    return { reset: false, loggedOutAll: false };
+  }
+
+  if (wasEnabled && resetTotp) {
+    if (!isFreshMfaDisableToken(accessToken)) {
+      throw new Error("TOTP_REAUTH_REQUIRED: Current access token is not fresh enough to disable existing 2FA");
+    }
+    const existingTotpFactors = extractEnabledTotpFactors(currentInfo);
+    if (!existingTotpFactors.length) {
+      throw new Error("TOTP_FACTOR_ID_MISSING: Existing 2FA is enabled, but no removable TOTP factor ID was returned");
+    }
+    console.log(`[2fa-reset-disabling] Removing ${existingTotpFactors.length} existing TOTP factor(s) before enrolling a new 2FA key.`);
+    for (const factor of existingTotpFactors) {
+      await postMfaEndpoint(
+        client,
+        `${chatgptBase}/backend-api/accounts/mfa/user/disable_in_house`,
+        {
+          headers: chatgptMfaHeaders(
+            { chatgptBase, accessToken, deviceId, accountId },
+            "/backend-api/accounts/mfa/user/disable_in_house",
+          ),
+          origin: chatgptBase,
+          referer: `${chatgptBase}/settings/security`,
+          json: { factor_id: factor.id },
+        },
+      );
+    }
+    console.log("[2fa-reset-disabled] Existing TOTP 2FA removed; creating a new 2FA key.");
   }
 
   const { data: enrollment } = await client.getJson(
     "POST",
     `${chatgptBase}/backend-api/accounts/mfa/enroll`,
     {
-      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa/enroll"),
+      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId, accountId }, "/backend-api/accounts/mfa/enroll"),
       origin: chatgptBase,
       referer: `${chatgptBase}/`,
       json: { factor_type: "totp" },
@@ -862,8 +915,11 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
   await writePrivateJson(resultPath, {
     version: 1,
     already_enabled: false,
+    reset: wasEnabled,
     activation_mode: "automatic",
     activation_succeeded: false,
+    logout_all_requested: Boolean(logoutAll),
+    logout_all_succeeded: false,
     email,
     secret,
     otpauth_uri: otpauthUri,
@@ -874,6 +930,7 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
   let code = generateTotp(secret);
   let generatedFromSecret = true;
   console.log("[2fa] Generated a current 6-digit activation code from the new 2FA key.");
+  let activatedAt = null;
   for (;;) {
     try {
       const { data: activation } = await client.getJson(
@@ -884,6 +941,7 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
             chatgptBase,
             accessToken,
             deviceId,
+            accountId,
           }, "/backend-api/accounts/mfa/user/activate_enrollment"),
           origin: chatgptBase,
           referer: `${chatgptBase}/`,
@@ -891,12 +949,16 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
         },
       );
       if (activation?.success === true) {
+        activatedAt = new Date().toISOString();
         await writePrivateJson(resultPath, {
           version: 1,
           already_enabled: false,
+          reset: wasEnabled,
           activation_mode: "automatic",
           activation_succeeded: true,
-          activated_at: new Date().toISOString(),
+          activated_at: activatedAt,
+          logout_all_requested: Boolean(logoutAll),
+          logout_all_succeeded: false,
           email,
           secret,
           otpauth_uri: otpauthUri,
@@ -921,7 +983,7 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
   }
   try {
     const { data: confirmedInfo } = await client.getJson("GET", infoUrl, {
-      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
+      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId, accountId }, "/backend-api/accounts/mfa_info"),
       referer: `${chatgptBase}/`,
     });
     if (!hasEnabledTotp(confirmedInfo)) {
@@ -930,12 +992,124 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
   } catch (error) {
     console.log(`[warn] 2FA activation succeeded, but the follow-up status check failed: ${error.message}`);
   }
-  console.log("[ok] 2FA setup activated");
+
+  let logoutAllSucceeded = false;
+  let loggedOutAllAt = null;
+  let logoutAllError = null;
+  if (logoutAll) {
+    console.log("[2fa-logout-all] Logging out of all devices after updating 2FA.");
+    try {
+      await postMfaEndpoint(
+        client,
+        `${chatgptBase}/backend-api/accounts/logout_all`,
+        {
+          headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId, accountId }, "/backend-api/accounts/logout_all"),
+          origin: chatgptBase,
+          referer: `${chatgptBase}/settings/security?view=sessions`,
+        },
+      );
+      logoutAllSucceeded = true;
+      loggedOutAllAt = new Date().toISOString();
+      console.log("[ok] Logged out of all devices");
+    } catch (error) {
+      logoutAllError = String(error?.message || "logout_all failed");
+      console.log(`[warn] 2FA activation succeeded, but logging out of all devices failed: ${logoutAllError}`);
+    }
+    await writePrivateJson(resultPath, {
+      version: 1,
+      already_enabled: false,
+      reset: wasEnabled,
+      activation_mode: "automatic",
+      activation_succeeded: true,
+      activated_at: activatedAt,
+      logout_all_requested: true,
+      logout_all_succeeded: logoutAllSucceeded,
+      logged_out_all_at: loggedOutAllAt,
+      logout_all_error: logoutAllError,
+      email,
+      secret,
+      otpauth_uri: otpauthUri,
+    });
+  }
+
+  console.log(wasEnabled ? "[ok] 2FA reset activated" : "[ok] 2FA setup activated");
+  return { reset: wasEnabled, loggedOutAll: logoutAllSucceeded };
 }
 
-function chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, targetPath) {
+async function fetchChatgptAccessToken(client, { chatgptBase }) {
+  try {
+    const enablePage = await client.follow(`${chatgptBase}/?action=enable&factor=totp`, {
+      referer: `${chatgptBase}/`,
+    });
+    const htmlToken = extractChatgptAccessToken(enablePage.last?.text || "");
+    if (htmlToken) return htmlToken;
+  } catch (error) {
+    if (isProxyRiskControlError(error)) throw error;
+  }
+  try {
+    const { data } = await client.getJson("GET", `${chatgptBase}/api/auth/session`, {
+      referer: `${chatgptBase}/`,
+    });
+    if (typeof data?.accessToken === "string" && data.accessToken.length >= 20) {
+      return data.accessToken;
+    }
+  } catch (error) {
+    if (isProxyRiskControlError(error)) throw error;
+  }
+  return null;
+}
+
+async function postMfaEndpoint(client, url, options = {}) {
+  const result = await client.request("POST", url, options);
+  assertOk(result, `POST ${url}`);
+  const text = String(result.text || "").trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { raw: text };
+  }
+}
+
+function extractChatgptAccountIdFromToken(accessToken) {
+  const parts = String(accessToken || "").split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = decodeJwtPayload(accessToken);
+    const accountId = payload?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+    return typeof accountId === "string" && accountId.trim() ? accountId.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function isFreshMfaDisableToken(accessToken, nowMs = Date.now()) {
+  const parts = String(accessToken || "").split(".");
+  if (parts.length !== 3) return true;
+  try {
+    const payload = decodeJwtPayload(accessToken);
+    const rawAuthTime = Number(payload?.pwd_auth_time);
+    if (!Number.isFinite(rawAuthTime) || rawAuthTime <= 0) return true;
+    const authTimeMs = rawAuthTime < 1e12 ? rawAuthTime * 1000 : rawAuthTime;
+    const elapsedMs = nowMs - authTimeMs;
+    const mfaRequired = payload?.["https://api.openai.com/mfa"]?.required;
+    return elapsedMs >= -60_000 && elapsedMs < 210_000 && (!mfaRequired || mfaRequired === "yes");
+  } catch {
+    return true;
+  }
+}
+
+function extractEnabledTotpFactors(info) {
+  if (!Array.isArray(info?.factors?.totp)) return [];
+  return info.factors.totp.filter(
+    (factor) => factor && typeof factor.id === "string" && factor.id.trim().length > 0,
+  );
+}
+
+function chatgptMfaHeaders({ chatgptBase, accessToken, deviceId, accountId }, targetPath) {
   return {
     authorization: `Bearer ${accessToken}`,
+    ...(accountId ? { "ChatGPT-Account-ID": accountId } : {}),
     "oai-device-id": deviceId,
     "oai-session-id": crypto.randomUUID(),
     "oai-language": "zh-CN",
@@ -1024,10 +1198,25 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
   if (!signin.url) throw new Error("signin/openai did not return url");
 
   const authRequestStartedAt = new Date().toISOString();
-  const authPage = await client.follow(signin.url, { referer: `${chatgptBase}/` });
+  let authPage = await client.follow(signin.url, { referer: `${chatgptBase}/` });
   console.log(`[info] Auth page: ${safeUrl(authPage.finalUrl)}`);
   if (authPage.last?.text) {
     console.log(`[info] Page text: ${summarizeHtml(authPage.last.text)}`);
+  }
+
+  // OpenAI 现在的登录默认是「无密码 OTP 优先」：即使账号有密码，也会先跳到
+  // /email-verification 并显示邮箱验证码，同时在页面上提供「改用密码」入口。
+  // 配置了密码时优先切回密码页，避免把有密码的账号走到邮箱验证码流程。
+  let emailVerificationFallbackUrl = null;
+  if (password && isEmailVerificationPage(authPage.finalUrl)) {
+    emailVerificationFallbackUrl = authPage.finalUrl;
+    console.log("[3/5] OpenAI 默认返回邮箱验证码页，正在切换到密码登录页。");
+    const passwordPage = await followPasswordLoginPage(client, emailVerificationFallbackUrl);
+    if (passwordPage) {
+      authPage = passwordPage;
+    } else {
+      console.log("[3/5] 密码登录页不可用，继续使用邮箱验证码。");
+    }
   }
 
   let authenticated;
@@ -1041,7 +1230,25 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
       deviceId,
       password,
       referer: authPage.finalUrl,
+      retryOnReject: !emailVerificationFallbackUrl,
     });
+    if (!authenticated && emailVerificationFallbackUrl) {
+      console.log("[warn] 配置的密码被拒绝，回退到邮箱验证码流程。");
+      const fallbackPage = await client.follow(emailVerificationFallbackUrl, { referer: authPage.finalUrl });
+      if (!isEmailVerificationPage(fallbackPage.finalUrl)) {
+        throw new Error("PASSWORD_REJECTED_AND_EMAIL_OTP_UNAVAILABLE: 密码被拒绝，且无法回到邮箱验证码页");
+      }
+      authPage = fallbackPage;
+      loginMethod = "email_otp";
+      console.log(`[email-otp-requested-at] ${new Date().toISOString()}`);
+      console.log("[3/5] Email OTP page reached. Enter code, or type r to resend.");
+      authenticated = await verifyEmailOtp(client, {
+        authBase,
+        rl,
+        deviceId,
+        referer: authPage.finalUrl,
+      });
+    }
   } else if (isEmailVerificationPage(authPage.finalUrl)) {
     loginMethod = "email_otp";
     console.log(`[email-otp-requested-at] ${authRequestStartedAt}`);
@@ -1095,12 +1302,14 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
 
 async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload }) {
   if (!isWorkspaceSelectionPayload(payload)) return payload;
-  const workspaceId = pickWorkspaceId(payload);
+  const workspaces = extractWorkspaces(payload, client, authBase);
+  const workspaceId = pickWorkspaceId(payload, client, authBase);
   if (!workspaceId) {
     console.log("[web] Workspace page did not include a selectable workspace; skipping selection.");
     return payload;
   }
   const workspaceUrl = getContinueUrl(payload) || `${authBase}/workspace`;
+  console.log(`[web] Workspaces: ${formatWorkspaceSummary(workspaces)} -> selected ${workspaceId}`);
   console.log("[web] Select ChatGPT login workspace");
   const { data } = await authJsonStep(client, authBase, "POST", "/api/accounts/workspace/select", {
     workspace_id: workspaceId,
@@ -1108,7 +1317,7 @@ async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload }
   return data;
 }
 
-async function verifyPassword(client, { authBase, rl, deviceId, password, referer }) {
+async function verifyPassword(client, { authBase, rl, deviceId, password, referer, retryOnReject = true }) {
   let nextPassword = password;
   for (;;) {
     const value = nextPassword || (await ask(rl, "Password (q=quit): "));
@@ -1127,6 +1336,10 @@ async function verifyPassword(client, { authBase, rl, deviceId, password, refere
       return data;
     } catch (error) {
       if (!isRejectedPasswordError(error)) throw error;
+      if (!retryOnReject) {
+        console.log("[warn] Password was rejected.");
+        return null;
+      }
       console.log("[warn] Password was rejected. Enter it again, or q to quit.");
     }
   }
@@ -1191,6 +1404,24 @@ function isRejectedTotpError(error) {
   return /(?:invalid|incorrect|wrong)[_\s-]*(?:totp|otp|code)|(?:totp|otp|code)[_\s-]*(?:invalid|incorrect|wrong)/i.test(
     String(error?.message || ""),
   );
+}
+
+async function followPasswordLoginPage(client, emailVerificationUrl) {
+  let nextUrl;
+  try {
+    nextUrl = new URL(emailVerificationUrl);
+  } catch {
+    return null;
+  }
+  nextUrl.pathname = "/log-in/password";
+  try {
+    const page = await client.follow(nextUrl.toString(), { referer: emailVerificationUrl });
+    console.log(`[info] Password login page: ${safeUrl(page.finalUrl)}`);
+    if (isPasswordLoginPage(page.finalUrl)) return page;
+  } catch (error) {
+    console.log(`[3/5] 密码登录页请求失败：${error.message}`);
+  }
+  return null;
 }
 
 function isPasswordLoginPage(url) {
@@ -1447,7 +1678,7 @@ async function runCodexOauth(client, options) {
   if (isPhoneBindingRequired(current)) {
     await options.saveCheckpoint?.("phone_required", { oauth });
     current = await bindPhoneIfNeeded(client, { ...options, checkpointOauth: oauth }, current, addPhoneUrl);
-  } else if (hasWorkspace(current)) {
+  } else if (hasWorkspace(current, client, options.authBase)) {
     console.log("[4/5] Existing workspace/session selected; phone binding was not requested");
   } else if (isLocalCallback(getContinueUrl(current))) {
     console.log("[4/5] Account selected; phone binding and workspace selection were not requested");
@@ -1507,8 +1738,10 @@ async function resumeCodexOauth(client, options, checkpoint) {
 async function finishCodexOauth(client, options, initial, oauth) {
   let current = initial;
 
-  const workspaceId = pickWorkspaceId(current);
+  const workspaces = extractWorkspaces(current, client, options.authBase);
+  const workspaceId = pickWorkspaceId(current, client, options.authBase);
   if (workspaceId) {
+    console.log(`[5/5] Workspaces: ${formatWorkspaceSummary(workspaces)} -> selected ${workspaceId}`);
     console.log("[5/5] Select workspace");
     const consentUrl = getContinueUrl(current);
     const consentReferer = consentUrl || `${options.authBase}/sign-in-with-chatgpt/codex/consent`;
@@ -1698,37 +1931,38 @@ async function buildSub2apiOauthExport({
     cookie,
   });
 
-  const claims = decodeJwtPayload(tokenSet.id_token);
-  const authClaims = claims["https://api.openai.com/auth"] || {};
-  const email = claims.email || "";
-  const chatgptAccountId = claims.sid || "";
-  const chatgptUserId = authClaims.user_id || claims.sub || "";
+  const {
+    email,
+    chatgptAccountId,
+    chatgptUserId,
+    planType,
+  } = extractIdTokenAccountMetadata(tokenSet.id_token);
   const account = {
     name: accountName || buildAccountName(email),
     platform: "openai",
     type: "oauth",
     credentials: {
       access_token: tokenSet.access_token,
+      auth_mode: "oauth",
       chatgpt_account_id: chatgptAccountId,
+      chatgpt_user_id: chatgptUserId,
+      client_id: clientId,
       email,
       id_token: tokenSet.id_token,
+      ...(planType ? { plan_type: planType } : {}),
       refresh_token: tokenSet.refresh_token,
     },
-    extra: {
+    extra: withSub2ApiExtraDefaults({
       account_id: chatgptAccountId,
       chatgpt_account_id: chatgptAccountId,
       chatgpt_user_id: chatgptUserId,
       client_id: clientId,
       email,
-      openai_long_context_billing_enabled: false,
-      openai_oauth_responses_websockets_v2_enabled: false,
-      openai_oauth_responses_websockets_v2_mode: "off",
-      privacy_mode: "training_set_failed",
-    },
-    concurrency: Number(concurrency || 10),
-    priority: Number(priority || 1),
-    rate_multiplier: Number(rateMultiplier || 1),
-    auto_pause_on_expired: true,
+    }),
+    ...SUB2API_ACCOUNT_DEFAULTS,
+    concurrency: Number(concurrency || SUB2API_ACCOUNT_DEFAULTS.concurrency),
+    priority: Number(priority || SUB2API_ACCOUNT_DEFAULTS.priority),
+    rate_multiplier: Number(rateMultiplier || SUB2API_ACCOUNT_DEFAULTS.rate_multiplier),
   };
 
   return {
@@ -1793,6 +2027,26 @@ async function exchangeOAuthCode({ authBase, clientId, code, codeVerifier, redir
   return data;
 }
 
+function extractAuthOrganizationId(authClaims) {
+  const organizations = authClaims?.organizations;
+  if (!Array.isArray(organizations) || organizations.length === 0) return "";
+  return organizations.find((org) => org?.is_default && org?.id)?.id
+    || organizations.find((org) => org?.id)?.id
+    || "";
+}
+
+function extractIdTokenAccountMetadata(idToken, fallback = {}) {
+  const claims = decodeJwtPayload(idToken);
+  const authClaims = claims["https://api.openai.com/auth"] || {};
+  return {
+    email: claims.email || fallback.email || "",
+    chatgptAccountId: authClaims.chatgpt_account_id || claims.sid || fallback.chatgptAccountId || "",
+    chatgptUserId: authClaims.user_id || claims.sub || fallback.chatgptUserId || "",
+    organizationId: extractAuthOrganizationId(authClaims) || fallback.organizationId || "",
+    planType: authClaims.chatgpt_plan_type || fallback.planType || "",
+  };
+}
+
 async function refreshSub2apiOauthExport({ authBase, sourcePath, targetPath, fallbackClientId, transport }) {
   let data;
   try {
@@ -1815,21 +2069,32 @@ async function refreshSub2apiOauthExport({ authBase, sourcePath, targetPath, fal
 
   if (credentials.id_token) {
     try {
-      const claims = decodeJwtPayload(credentials.id_token);
-      const authClaims = claims["https://api.openai.com/auth"] || {};
-      const accountId = claims.sid || credentials.chatgpt_account_id || "";
-      const userId = authClaims.user_id || claims.sub || account?.extra?.chatgpt_user_id || "";
-      const email = claims.email || credentials.email || account?.extra?.email || "";
+      const {
+        email,
+        chatgptAccountId: accountId,
+        chatgptUserId: userId,
+        planType,
+      } = extractIdTokenAccountMetadata(credentials.id_token, {
+        email: credentials.email || account?.extra?.email || "",
+        chatgptAccountId: credentials.chatgpt_account_id || "",
+        chatgptUserId: account?.extra?.chatgpt_user_id || credentials.chatgpt_user_id || "",
+        planType: credentials.plan_type || "",
+      });
+      credentials.auth_mode = "oauth";
       credentials.chatgpt_account_id = accountId;
+      credentials.chatgpt_user_id = userId;
+      credentials.client_id = clientId;
       credentials.email = email;
-      account.extra = {
+      delete credentials.organization_id;
+      if (planType) credentials.plan_type = planType;
+      account.extra = withSub2ApiExtraDefaults({
         ...(account.extra || {}),
         account_id: accountId,
         chatgpt_account_id: accountId,
         chatgpt_user_id: userId,
         client_id: clientId,
         email,
-      };
+      });
       if (email) account.name = buildAccountName(email);
     } catch {
       // Keep the existing account metadata if the provider omits or changes the ID token format.
@@ -2000,17 +2265,73 @@ function buildAccountName(email) {
   return email ? `oauth---${email}` : `oauth---${new Date().toISOString()}`;
 }
 
-function pickWorkspaceId(payload) {
-  const workspaces = payload?.["oai-client-auth-session"]?.workspaces;
-  if (!Array.isArray(workspaces) || workspaces.length === 0) return null;
-  const organization = workspaces.find((item) => item?.kind === "organization" && item?.id);
-  const firstAvailable = workspaces.find((item) => item?.id);
-  return (organization || firstAvailable)?.id || null;
+function decodeSessionCookiePayload(rawValue) {
+  if (!rawValue || typeof rawValue !== "string") return null;
+  let decoded = rawValue;
+  try {
+    decoded = decodeURIComponent(rawValue);
+  } catch {}
+  if (decoded.trim().startsWith("{")) {
+    try {
+      return JSON.parse(decoded);
+    } catch {}
+  }
+  const firstPart = decoded.split(".")[0];
+  if (!firstPart) return null;
+  try {
+    return JSON.parse(Buffer.from(firstPart, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
 }
 
-function hasWorkspace(payload) {
-  const workspaces = payload?.["oai-client-auth-session"]?.workspaces;
-  return Array.isArray(workspaces) && workspaces.length > 0;
+function extractWorkspaces(payload, client = null, authBase = null) {
+  const fromPayload = payload?.["oai-client-auth-session"]?.workspaces;
+  if (Array.isArray(fromPayload) && fromPayload.length > 0) return fromPayload;
+  const cookieValue = client?.jar?.value?.("oai-client-auth-session", authBase || undefined)
+    || client?.jar?.value?.("oai-client-auth-session");
+  const cookieSession = decodeSessionCookiePayload(cookieValue);
+  const fromCookie = cookieSession?.workspaces;
+  return Array.isArray(fromCookie) && fromCookie.length > 0 ? fromCookie : [];
+}
+
+function isPreferredBusinessWorkspace(item) {
+  if (!item?.id) return false;
+  const kind = String(item?.kind || "").toLowerCase();
+  const structure = String(item?.structure || "").toLowerCase();
+  const planType = String(item?.plan_type || item?.planType || item?.type || "").toLowerCase();
+  if (["organization", "business", "team", "enterprise", "workspace"].includes(kind)) return true;
+  if (structure === "workspace") return true;
+  return /(business|team|enterprise)/.test(planType);
+}
+
+function formatWorkspaceSummary(workspaces) {
+  return workspaces
+    .map((item) => {
+      const attrs = [item?.kind, item?.structure, item?.plan_type || item?.planType, item?.title]
+        .filter(Boolean)
+        .join("/");
+      return attrs ? `${item?.id || "<no-id>"}(${attrs})` : (item?.id || "<no-id>");
+    })
+    .join(", ");
+}
+
+function pickWorkspaceId(payload, client = null, authBase = null) {
+  const workspaces = extractWorkspaces(payload, client, authBase);
+  if (workspaces.length === 0) return null;
+  const preferred = workspaces.find(isPreferredBusinessWorkspace);
+  const nonPersonal = workspaces.find(
+    (item) =>
+      item?.id
+      && String(item?.kind || "").toLowerCase() !== "personal"
+      && String(item?.structure || "").toLowerCase() !== "personal",
+  );
+  const firstAvailable = workspaces.find((item) => item?.id);
+  return (preferred || nonPersonal || firstAvailable)?.id || null;
+}
+
+function hasWorkspace(payload, client = null, authBase = null) {
+  return extractWorkspaces(payload, client, authBase).length > 0;
 }
 
 function isPhoneBindingRequired(payload) {
@@ -2178,7 +2499,7 @@ async function removeProtocolCheckpoint(checkpointPath) {
 }
 
 function isExpiredCheckpointError(error) {
-  return /CHECKPOINT_INVALID|SESSION_SELECTION_INVALID|CODEX_AUTH_LOGIN_REQUIRED|TOTP_ACCESS_TOKEN_MISSING|invalid_state|no longer valid|session.+(?:invalid|expired)|expired.+session/i.test(
+  return /CHECKPOINT_INVALID|SESSION_SELECTION_INVALID|CODEX_AUTH_LOGIN_REQUIRED|TOTP_ACCESS_TOKEN_MISSING|TOTP_REAUTH_REQUIRED|invalid_state|no longer valid|session.+(?:invalid|expired)|expired.+session/i.test(
     String(error?.message || ""),
   );
 }
@@ -2220,6 +2541,8 @@ function parseArgs(argv) {
     else if (item === "--debug-auth") args.debugAuth = true;
     else if (item === "--web-only") args.webOnly = true;
     else if (item === "--setup-totp") args.setupTotp = true;
+    else if (item === "--reset-totp") args.resetTotp = true;
+    else if (item === "--logout-all") args.logoutAll = true;
     else if (item === "--add-password") args.addPassword = true;
     else if (item.startsWith("--password-add-result=")) args.passwordAddResult = item.slice("--password-add-result=".length);
     else if (item === "--password-add-result") args.passwordAddResult = argv[++i];
@@ -2362,6 +2685,8 @@ Options:
   --phone <phone>                 Phone number in E.164 format. If omitted, prompt when needed.
   --web-only                      Only complete ChatGPT web login, skip Codex OAuth.
   --setup-totp                    Sign in and set up TOTP 2FA; skip Codex OAuth.
+  --reset-totp                    With --setup-totp, disable existing TOTP 2FA first and enroll a new key.
+  --logout-all                    With --setup-totp, call /backend-api/accounts/logout_all after activating 2FA.
   --totp-result <file>            Private 2FA setup result. Default: ${DEFAULT_TOTP_RESULT}
   --add-password                  Sign in and add a password to a passwordless account.
   --password-add-result <file>    Private add-password result. Default: ${DEFAULT_PASSWORD_ADD_RESULT}
@@ -2373,9 +2698,9 @@ Options:
   --checkpoint <file>             Save resumable login state after email verification.
   --resume-checkpoint <file>      Resume a saved login state before requesting a new email code.
   --sub2api-name <name>           Account name in sub2api. Default: oauth---<email>
-  --concurrency <number>          sub2api concurrency. Default: 10
-  --priority <number>             sub2api priority. Default: 1
-  --rate-multiplier <number>      sub2api rate_multiplier. Default: 1
+  --concurrency <number>          sub2api concurrency. Default: ${SUB2API_ACCOUNT_DEFAULTS.concurrency}
+  --priority <number>             sub2api priority. Default: ${SUB2API_ACCOUNT_DEFAULTS.priority}
+  --rate-multiplier <number>      sub2api rate_multiplier. Default: ${SUB2API_ACCOUNT_DEFAULTS.rate_multiplier}
   --proxy <url>                   Account proxy; supports http, socks5 and socks5h.
   --tls-profile <name>            curl_cffi browser profile. Default: chrome146; use auto to enable probing
   --native-http                   Disable the Python TLS fingerprint transport.
@@ -2406,5 +2731,5 @@ run().catch((error) => {
 });
 
 function isProxyRiskControlError(error) {
-  return /PROXY_RISK_CONTROL|PROXY_CONNECTION_RETRY/i.test(String(error?.message || ""));
+  return /PROXY_RISK_CONTROL|PROXY_CONNECTION_RETRY|PROXY_CHECK_FAILED/i.test(String(error?.message || ""));
 }

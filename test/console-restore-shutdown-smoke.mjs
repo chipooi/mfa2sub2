@@ -19,6 +19,10 @@ const interruptedPasswordId = "33333333-3333-4333-8333-333333333333";
 const interruptedPasswordEmail = "restore-password@example.com";
 const interruptedTotpId = "44444444-4444-4444-8444-444444444444";
 const interruptedTotpEmail = "restore-totp@example.com";
+const staleFreeId = "55555555-5555-4555-8555-555555555555";
+const staleFreeDir = path.join(outputRoot, staleFreeId);
+const staleFreeEmail = "always-free@example.com";
+const sixHoursAgoIso = new Date(Date.now() - 6 * 60 * 60_000).toISOString();
 const restoredOperationAt = "2026-08-12T08:30:00.000Z";
 const port = await findAvailablePort();
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -92,6 +96,25 @@ await fs.writeFile(path.join(interruptedPasswordDir, "job-meta.json"), `${JSON.s
   created_at: new Date().toISOString(),
   updated_at: new Date().toISOString(),
   login_checkpoint_available: true,
+}, null, 2)}\n`);
+await fs.mkdir(staleFreeDir, { recursive: true });
+await fs.writeFile(path.join(staleFreeDir, "sub2api-import-oauth.json"), `${JSON.stringify({
+  type: "sub2api-data",
+  version: 1,
+  accounts: [{ name: `oauth---${staleFreeEmail}`, credentials: { email: staleFreeEmail, plan_type: "business" }, extra: { email: staleFreeEmail } }],
+}, null, 2)}\n`);
+await fs.writeFile(path.join(staleFreeDir, "job-meta.json"), `${JSON.stringify({
+  version: 1,
+  email: staleFreeEmail,
+  status: "completed",
+  prompt: "授权完成，可以下载导入文件",
+  result_saved: true,
+  attempt: 1,
+  created_at: sixHoursAgoIso,
+  completed_at: sixHoursAgoIso,
+  first_login_at: sixHoursAgoIso,
+  updated_at: sixHoursAgoIso,
+  plan_type: "business",
 }, null, 2)}\n`);
 const interruptedTotpDir = path.join(outputRoot, interruptedTotpId);
 await fs.mkdir(interruptedTotpDir, { recursive: true });
@@ -180,6 +203,33 @@ try {
   assert.equal(recoveredTotp.totpSetupError, null);
   assert.match(recoveredTotp.prompt, /已恢复成功激活的 2FA 密钥/);
   await assert.rejects(fs.access(path.join(interruptedTotpDir, "totp-setup-result.json")));
+
+  const staleFreeRestored = page.jobs.find((job) => job.id === staleFreeId);
+  assert.ok(staleFreeRestored);
+  assert.equal(staleFreeRestored.freePlanReloginWindowExpired, true);
+  const staleReloginResponse = await fetch(`${baseUrl}/api/jobs/${staleFreeId}/relogin`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      autoUploadSub2Api: true,
+      sub2apiConfig: { baseUrl: sub2apiUrl, adminApiKey: "shutdown-test-key" },
+    }),
+  });
+  assert.equal(staleReloginResponse.status, 200, await staleReloginResponse.text());
+  const staleFreeAfterRelogin = await waitForJob(
+    headers,
+    staleFreeId,
+    (job) => job.status === "completed" && job.attempt === 2,
+  );
+  await delay(250);
+  const staleFreeSettled = (await fetch(`${baseUrl}/api/jobs`, { headers }).then((r) => r.json()))
+    .jobs.find((job) => job.id === staleFreeId);
+  assert.equal(staleFreeSettled.attempt, 2, "must not auto-relogin again when >5h since login and plan is free");
+  assert.equal(staleFreeSettled.freePlanReloginCount, 0);
+  assert.equal(staleFreeSettled.planType, "free");
+  assert.equal(staleFreeSettled.autoUploadStatus, "skipped");
+  assert.match(staleFreeSettled.autoUploadError || "", /超过 5 小时/);
+  assert.match(staleFreeSettled.prompt || "", /超 5 小时/);
 
   const createResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",

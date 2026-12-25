@@ -16,7 +16,13 @@ import {
   validateMailApiUrl,
 } from "./mail-otp.mjs";
 import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers.mjs";
+import {
+  SUB2API_ACCOUNT_DEFAULTS,
+  SUB2API_EXTRA_DEFAULTS,
+  withSub2ApiExtraDefaults,
+} from "./sub2api-defaults.mjs";
 import { DirectTlsProfileProbe, proxySupportsSessionRotation } from "./tls-transport.mjs";
+import { createMfaWorkspace, MFA_WORKSPACE_DIRNAME } from "./mfa-workspace.mjs";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 4399;
@@ -27,6 +33,7 @@ const MAX_PROXY_RISK_RETRIES = 10;
 const MAX_PROXY_CONNECTION_FAILURES = 20;
 const PROXY_CONNECTION_RETRY_BASE_MS = Math.max(1, Number(process.env.PROXY_CONNECTION_RETRY_BASE_MS || 1_000));
 const PROXY_CONNECTION_RETRY_MAX_MS = 15_000;
+const PROXY_POOL_PAUSE_MS = readDurationEnv("PROXY_POOL_PAUSE_MS", 10 * 60_000, 0);
 const PAGE_SIZE = 20;
 const MAX_LOG_CHARS = 80_000;
 const JOB_META_FILENAME = "job-meta.json";
@@ -34,8 +41,11 @@ const LOGIN_CHECKPOINT_FILENAME = "login-checkpoint.json";
 const TOTP_SETUP_RESULT_FILENAME = "totp-setup-result.json";
 const PASSWORD_ADD_RESULT_FILENAME = "password-add-result.json";
 const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
+const SUB2API_PROXY_CURSOR_FILENAME = "sub2api-proxy-cursor.json";
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
+const MAX_FREE_PLAN_RELOGINS = 3;
+const FREE_PLAN_RELOGIN_WINDOW_MS = readDurationEnv("FREE_PLAN_RELOGIN_WINDOW_MS", 5 * 60 * 60_000, 0);
 const MAIL_POLL_INTERVAL_MS = 2_500;
 const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
 const MAX_MAIL_REQUEST_BODY_BYTES = 64 * 1024;
@@ -63,7 +73,32 @@ const OUTPUT_ROOT = path.resolve(
   process.env.ONBOARDING_OUTPUT_ROOT || path.join(WORKSPACE_ROOT, "tmp", "chatgpt-onboarding-console"),
 );
 const SUB2API_MONITOR_PATH = path.join(OUTPUT_ROOT, SUB2API_MONITOR_FILENAME);
+const SUB2API_PROXY_CURSOR_PATH = path.join(OUTPUT_ROOT, SUB2API_PROXY_CURSOR_FILENAME);
 const credentialStore = createCredentialStore();
+const mfaWorkspace = createMfaWorkspace({
+  outputRoot: OUTPUT_ROOT,
+  workspaceRoot: WORKSPACE_ROOT,
+  protocolScript: PROTOCOL_SCRIPT,
+  credentialStore,
+  parseBatchEntries,
+  normalizeLoginCredentials,
+  normalizeProxyUrl,
+  normalizeTotpSecret,
+  normalizeEmailFilter,
+  isEmail,
+  generateStrongPassword,
+  httpError,
+  sendJson,
+  readJson,
+  extractResponseMessage,
+  sanitizeLog,
+  downloadTimestamp,
+  getMailRequestConfig: () => mailRequestConfig,
+  fetchMailboxOtpCandidates,
+  filterMailboxOtpCandidatesByRequestTime,
+  validateMailApiUrl,
+  proxySupportsSessionRotation,
+});
 const consoleToken = crypto.randomBytes(24).toString("base64url");
 const jobs = new Map();
 const customSmsPoolPositions = new Map();
@@ -74,6 +109,12 @@ let shuttingDown = false;
 let queueSchedulingPaused = false;
 let shutdownPromise = null;
 let sub2ApiMonitorConfig = null;
+let sub2ApiMonitorConfigs = [];
+let latestSub2ApiUploadConfig = null;
+const sub2ApiProxyCursors = new Map();
+const sub2ApiProxyCatalog = new Map();
+const sub2ApiProxyPausedUntil = new Map();
+let proxyCursorWritePromise = Promise.resolve();
 let sub2ApiMonitorTimer = null;
 let sub2ApiMonitorPromise = null;
 let mailRequestConfig = { method: "GET", url: null, headers: {} };
@@ -117,7 +158,9 @@ if (!Number.isInteger(requestedPort) || requestedPort < 1 || requestedPort > 655
 
 await fs.mkdir(OUTPUT_ROOT, { recursive: true });
 await loadSub2ApiMonitorConfiguration();
+await loadSub2ApiProxyCursors();
 await syncCompletedOutputs(true);
+await mfaWorkspace.startup();
 scheduleQueuedJobs();
 scheduleSub2ApiMonitor();
 
@@ -211,9 +254,18 @@ async function handleApi(req, res, requestUrl) {
         sourceExport: true,
         cancelAll: true,
         sub2apiUpload: true,
+        sub2apiProxyPool: true,
+        sub2apiProxyPoolLogin: true,
+        sub2apiAutoUpload: true,
+        sub2apiReloginAutoUpload: true,
+        sub2apiFreePlanGuard: true,
         sub2apiMonitor: true,
+        sub2apiMultiPool: true,
         tlsFingerprint: true,
         totpSetup: true,
+        totpReset: true,
+        logoutAllAfterTotpReset: true,
+        mfaIsolatedWorkspace: true,
         passwordAdd: true,
         forceRelogin: true,
       },
@@ -226,16 +278,28 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
+  if (requestUrl.pathname.startsWith("/api/mfa/")) {
+    await mfaWorkspace.handleApi(req, res, requestUrl);
+    return;
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/api/jobs") {
     const requestedPage = Math.max(1, Number.parseInt(requestUrl.searchParams.get("page") || "1", 10) || 1);
-    await sendJobsPage(res, requestedPage);
+    const statusFilter = requestUrl.searchParams.get("statusFilter") || "all";
+    const search = requestUrl.searchParams.get("search") || "";
+    await sendJobsPage(res, requestedPage, { statusFilter, search });
     return;
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/query") {
     const body = await readJson(req);
     const requestedPage = Math.max(1, Number.parseInt(body.page || "1", 10) || 1);
-    await sendJobsPage(res, requestedPage, normalizeEmailFilter(body.emails));
+    const emails = Array.isArray(body.emails) && body.emails.length ? normalizeEmailFilter(body.emails) : null;
+    await sendJobsPage(res, requestedPage, {
+      emails,
+      statusFilter: body.statusFilter || "all",
+      search: body.search || "",
+    });
     return;
   }
 
@@ -262,15 +326,53 @@ async function handleApi(req, res, requestUrl) {
     const hasCredentialUpdate = ["password", "mailApiUrl", "mailRequestBody", "totpSecret"].some((key) => Object.hasOwn(body, key));
     const credentials = normalizeLoginCredentials(body);
     const hasProxyUpdate = Object.hasOwn(body, "proxyUrl");
-    const proxyUrl = hasProxyUpdate ? normalizeProxyUrl(body.proxyUrl) : null;
+    const manualProxyUrl = hasProxyUpdate ? normalizeProxyUrl(body.proxyUrl) : null;
+    const autoUploadSub2Api = Boolean(body.autoUploadSub2Api);
+    const rawSub2ApiConfig = resolveOptionalSub2ApiUploadConfig(body.sub2apiConfig);
+    const shouldUsePoolForLogin = Boolean(rawSub2ApiConfig?.useProxyPoolForLogin && rawSub2ApiConfig.proxyPoolMode !== "none");
+    const shouldRefreshPool = Boolean(rawSub2ApiConfig && (autoUploadSub2Api || shouldUsePoolForLogin));
+    const loginPool = shouldRefreshPool
+      ? await refreshSub2ApiConfigProxyPool(rawSub2ApiConfig, { resolveCredentials: shouldUsePoolForLogin })
+      : { config: rawSub2ApiConfig, refreshed: false, count: 0, error: null };
+    if (loginPool.config) latestSub2ApiUploadConfig = loginPool.config;
+    const existingBeforeAdd = findJobByEmail(email);
+    const remoteProxyMap = shouldUsePoolForLogin && loginPool.config
+      ? await listSub2ApiRemoteProxyIdsByEmail(loginPool.config)
+      : null;
+    const assignedProxy = shouldUsePoolForLogin && loginPool.config
+      ? resolveLoginProxyAssignmentsForJobs(
+          loginPool.config,
+          [existingBeforeAdd || { email }],
+          remoteProxyMap,
+        )[0]
+      : null;
+    if (shouldUsePoolForLogin) {
+      assertValidLoginProxyAssignments([existingBeforeAdd], [assignedProxy], loginPool);
+    }
+    const effectiveProxyUrl = assignedProxy?.proxyUrl || manualProxyUrl;
+    const effectiveHasProxyUpdate = Boolean(assignedProxy?.proxyUrl) || hasProxyUpdate;
     const result = await withEmailJobLock(email, async () => {
       const existing = findJobByEmail(email);
       if (existing) {
-        if (hasCredentialUpdate) await updateJobCredentials(existing, credentials, { proxyUrl, hasProxyUpdate });
-        else if (hasProxyUpdate) await updateJobProxy(existing, proxyUrl);
-        return { job: existing, created: false, updated: hasCredentialUpdate || hasProxyUpdate };
+        if (hasCredentialUpdate) await updateJobCredentials(existing, credentials, { proxyUrl: effectiveProxyUrl, hasProxyUpdate: effectiveHasProxyUpdate });
+        else if (effectiveHasProxyUpdate) await updateJobProxy(existing, effectiveProxyUrl);
+        if (assignedProxy?.proxyUrl) {
+          existing.sub2apiProxyId = assignedProxy.id;
+          existing.sub2apiProxyLabel = assignedProxy.label;
+          await saveJobMetadata(existing);
+        }
+        return { job: existing, created: false, updated: hasCredentialUpdate || effectiveHasProxyUpdate };
       }
-      return { job: await startJob(email, credentials, proxyUrl), created: true, updated: false };
+      return {
+        job: await startJob(email, credentials, effectiveProxyUrl, {
+          autoUploadSub2Api,
+          autoUploadSub2ApiConfig: autoUploadSub2Api ? loginPool.config : null,
+          sub2apiProxyId: assignedProxy?.proxyUrl ? assignedProxy.id : 0,
+          sub2apiProxyLabel: assignedProxy?.proxyUrl ? assignedProxy.label : null,
+        }),
+        created: true,
+        updated: false,
+      };
     });
     sendJson(res, result.created ? 201 : 200, { ...result, job: publicJob(result.job) });
     return;
@@ -279,19 +381,68 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/batch") {
     const body = await readJson(req);
     const entries = parseBatchEntries(body.text, mailRequestConfig);
-    const proxyUrl = normalizeProxyUrl(body.proxyUrl);
-    const results = await Promise.all(entries.map((entry) => withEmailJobLock(entry.email, async () => {
+    const manualProxyUrl = normalizeProxyUrl(body.proxyUrl);
+    const autoUploadSub2Api = Boolean(body.autoUploadSub2Api);
+    const rawSub2ApiConfig = resolveOptionalSub2ApiUploadConfig(body.sub2apiConfig);
+    const shouldUsePoolForLogin = Boolean(rawSub2ApiConfig?.useProxyPoolForLogin && rawSub2ApiConfig.proxyPoolMode !== "none");
+    const shouldRefreshPool = Boolean(rawSub2ApiConfig && (autoUploadSub2Api || shouldUsePoolForLogin));
+    const poolRefresh = shouldRefreshPool
+      ? await refreshSub2ApiConfigProxyPool(rawSub2ApiConfig, { resolveCredentials: shouldUsePoolForLogin })
+      : { config: null, refreshed: false, count: 0, error: null };
+    const effectiveSub2ApiConfig = poolRefresh.config;
+    const autoUploadConfig = autoUploadSub2Api ? effectiveSub2ApiConfig : null;
+    if (effectiveSub2ApiConfig) latestSub2ApiUploadConfig = effectiveSub2ApiConfig;
+    const batchTargets = entries.map((entry) => findJobByEmail(entry.email) || { email: entry.email });
+    const remoteProxyMap = shouldUsePoolForLogin && effectiveSub2ApiConfig
+      ? await listSub2ApiRemoteProxyIdsByEmail(effectiveSub2ApiConfig)
+      : null;
+    const loginAssignments = shouldUsePoolForLogin && effectiveSub2ApiConfig
+      ? resolveLoginProxyAssignmentsForJobs(
+          effectiveSub2ApiConfig,
+          batchTargets,
+          remoteProxyMap,
+        )
+      : [];
+    if (shouldUsePoolForLogin) {
+      assertValidLoginProxyAssignments(
+        entries.map((entry) => findJobByEmail(entry.email)),
+        loginAssignments,
+        poolRefresh,
+      );
+    }
+    const results = await Promise.all(entries.map((entry, index) => withEmailJobLock(entry.email, async () => {
+      const assigned = loginAssignments[index];
+      const jobProxyUrl = assigned?.proxyUrl || manualProxyUrl;
       const existing = findJobByEmail(entry.email);
       if (existing) {
-        await updateJobCredentials(existing, entry, { proxyUrl, hasProxyUpdate: true });
+        await updateJobCredentials(existing, entry, { proxyUrl: jobProxyUrl, hasProxyUpdate: true });
+        if (assigned?.proxyUrl) {
+          existing.sub2apiProxyId = assigned.id;
+          existing.sub2apiProxyLabel = assigned.label;
+          await saveJobMetadata(existing);
+        }
         return { job: existing, updated: true };
       }
-      return { job: await startJob(entry.email, entry, proxyUrl), updated: false };
+      return {
+        job: await startJob(entry.email, entry, jobProxyUrl, {
+          autoUploadSub2Api,
+          autoUploadSub2ApiConfig: autoUploadConfig,
+          sub2apiProxyId: assigned?.proxyUrl ? assigned.id : 0,
+          sub2apiProxyLabel: assigned?.proxyUrl ? assigned.label : null,
+        }),
+        updated: false,
+      };
     })));
     sendJson(res, 201, {
       jobs: results.map((item) => publicJob(item.job)),
       created: results.filter((item) => !item.updated).length,
       updated: results.filter((item) => item.updated).length,
+      autoUploadEnabled: autoUploadSub2Api,
+      autoUploadConfigured: Boolean(autoUploadConfig || latestSub2ApiUploadConfig || sub2ApiMonitorConfig),
+      proxyPoolRefreshed: poolRefresh.refreshed,
+      proxyPoolCount: poolRefresh.count,
+      proxyPoolLoginEnabled: shouldUsePoolForLogin && loginAssignments.some((item) => Boolean(item?.proxyUrl)),
+      proxyPoolError: poolRefresh.error,
     });
     return;
   }
@@ -317,6 +468,29 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
+  if (req.method === "POST" && requestUrl.pathname === "/api/jobs/delete-failed") {
+    const body = await readJson(req);
+    const emails = Array.isArray(body.emails) && body.emails.length ? normalizeEmailFilter(body.emails) : null;
+    const emailSet = emails?.length ? new Set(emails) : null;
+    const search = String(body.search || "").trim().toLowerCase();
+    const targets = listUniqueJobs().filter((job) => (
+      isDeletableFailedAuthJob(job)
+      && (!emailSet || emailSet.has(job.email.toLowerCase()))
+      && matchesAuthSearch(job, search)
+    ));
+    const deletedIds = [];
+    for (const target of targets) {
+      await withEmailJobLock(target.email, async () => {
+        const current = findJobByEmail(target.email);
+        if (!current || !isDeletableFailedAuthJob(current)) return;
+        await deleteJobsByEmail(current.email);
+        deletedIds.push(current.id);
+      });
+    }
+    sendJson(res, 200, { deleted: deletedIds.length, ids: deletedIds });
+    return;
+  }
+
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/reauthorize-batch") {
     const body = await readJson(req);
     const selected = resolveSelectedJobs(body.ids);
@@ -324,20 +498,33 @@ async function handleApi(req, res, requestUrl) {
       (job) => !["completed", "failed", "canceled", "reauth_required", "resume_available"].includes(job.status),
     );
     if (unsupported) throw httpError(409, `${unsupported.email} 当前仍在进行中，不能重新授权`);
-    await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
-      if (job.status === "completed") await regenerateJob(job, body);
-      else await retryJob(job, body);
+    const { effectiveOptions, poolRefresh, loginAssignments } = await prepareBatchAutoUploadOptions(body, selected);
+    await Promise.all(selected.map((job, index) => withEmailJobLock(job.email, async () => {
+      const jobOptions = applyAssignedLoginProxyToOptions(effectiveOptions, loginAssignments[index], job);
+      if (job.status === "completed") await regenerateJob(job, jobOptions);
+      else await retryJob(job, jobOptions);
     })));
-    sendJson(res, 200, { jobs: selected.map(publicJob), started: selected.length });
+    sendJson(res, 200, {
+      jobs: selected.map(publicJob),
+      started: selected.length,
+      proxyPoolRefreshed: poolRefresh.refreshed,
+      proxyPoolCount: poolRefresh.count,
+      proxyPoolLoginEnabled: loginAssignments.some((item) => Boolean(item?.proxyUrl)),
+    });
     return;
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/relogin-batch") {
     const body = await readJson(req);
     const selected = resolveSelectedJobs(body.ids);
+    const eligibleTargets = selected.filter((job) => canForceRelogin(job));
+    const { effectiveOptions, poolRefresh, loginAssignments } = await prepareBatchAutoUploadOptions(body, eligibleTargets);
+    let assignmentIndex = 0;
     const started = await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
       if (!canForceRelogin(job)) return null;
-      await forceReloginJob(job, body);
+      const assigned = loginAssignments[assignmentIndex];
+      assignmentIndex += 1;
+      await forceReloginJob(job, applyAssignedLoginProxyToOptions(effectiveOptions, assigned, job));
       return job;
     })));
     const eligible = started.filter(Boolean);
@@ -346,6 +533,9 @@ async function handleApi(req, res, requestUrl) {
       jobs: eligible.map(publicJob),
       started: eligible.length,
       skipped: selected.length - eligible.length,
+      proxyPoolRefreshed: poolRefresh.refreshed,
+      proxyPoolCount: poolRefresh.count,
+      proxyPoolLoginEnabled: loginAssignments.some((item) => Boolean(item?.proxyUrl)),
     });
     return;
   }
@@ -394,92 +584,127 @@ async function handleApi(req, res, requestUrl) {
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/groups") {
     const body = await readJson(req);
-    const config = normalizeSub2ApiConfig(body.config);
-    const payload = await requestSub2Api(config, "/api/v1/admin/groups/all?platform=openai");
-    const groups = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : [];
-    sendJson(res, 200, {
-      groups: groups
-        .filter((group) => group && Number.isInteger(Number(group.id)))
-        .map((group) => ({
-          id: Number(group.id),
-          name: String(group.name || `号池 ${group.id}`),
-          status: String(group.status || "active"),
-        })),
-    });
+    const config = normalizeSub2ApiEndpointConfig(body.config);
+    const groups = await fetchSub2ApiOptionsGroups(config);
+    sendJson(res, 200, { groups });
     return;
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/options") {
     const body = await readJson(req);
-    const config = normalizeSub2ApiConfig(body.config);
-    const [groupPayload, proxyPayload] = await Promise.all([
-      requestSub2Api(config, "/api/v1/admin/groups/all?platform=openai"),
-      requestSub2Api(config, "/api/v1/admin/proxies/all"),
+    const config = normalizeSub2ApiEndpointConfig(body.config);
+    const [groupResult, proxyResult] = await Promise.allSettled([
+      fetchSub2ApiOptionsGroups(config),
+      fetchSub2ApiOptionsProxies(config),
     ]);
-    const groups = Array.isArray(groupPayload) ? groupPayload : Array.isArray(groupPayload?.data) ? groupPayload.data : [];
-    const proxies = Array.isArray(proxyPayload) ? proxyPayload : Array.isArray(proxyPayload?.data) ? proxyPayload.data : [];
+    if (groupResult.status === "rejected" && proxyResult.status === "rejected") {
+      throw groupResult.reason;
+    }
+    if (groupResult.status === "rejected" && [401, 403].includes(groupResult.reason?.remoteStatus)) {
+      throw groupResult.reason;
+    }
+    const groups = groupResult.status === "fulfilled" ? groupResult.value : [];
+    const proxies = proxyResult.status === "fulfilled" ? proxyResult.value : [];
+    const warnings = [];
+    if (groupResult.status === "rejected") warnings.push(`分组拉取失败：${groupResult.reason?.message || groupResult.reason}`);
+    if (proxyResult.status === "rejected") warnings.push(`代理拉取失败：${proxyResult.reason?.message || proxyResult.reason}`);
     sendJson(res, 200, {
-      groups: groups
-        .filter((group) => group && Number.isInteger(Number(group.id)))
-        .map((group) => ({ id: Number(group.id), name: String(group.name || `号池 ${group.id}`), status: String(group.status || "active") })),
-      proxies: proxies
-        .filter((proxy) => proxy && Number.isInteger(Number(proxy.id)))
-        .map((proxy) => ({
-          id: Number(proxy.id),
-          name: String(proxy.name || `代理 ${proxy.id}`),
-          protocol: String(proxy.protocol || ""),
-          host: String(proxy.host || ""),
-          port: Number(proxy.port || 0),
-          ipAddress: String(proxy.ip_address || ""),
-          status: String(proxy.status || "active"),
-        })),
+      groups,
+      proxies,
+      ...(warnings.length ? { warnings } : {}),
     });
     return;
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/upload") {
     const body = await readJson(req);
-    const config = normalizeSub2ApiConfig(body.config);
+    const rawConfig = normalizeSub2ApiConfig(body.config);
+    const poolRefresh = await refreshSub2ApiConfigProxyPool(rawConfig, {
+      resolveCredentials: rawConfig.useProxyPoolForLogin,
+    });
+    const config = poolRefresh.config;
+    latestSub2ApiUploadConfig = config;
     const selected = resolveSelectedJobs(body.ids);
     const downloadable = selected.filter((job) => job.resultSaved);
     if (downloadable.length === 0) throw httpError(409, "选中的任务里没有已完成的导入文件");
-    const payload = await buildSub2ApiUploadPayload(downloadable);
-    const idempotencyKey = `tosub2-upload-${crypto.randomUUID()}`;
 
-    const accounts = payload.accounts.map((account) => {
-      const { proxy_key: _proxyKey, ...accountData } = account;
-      const credentials = { ...(account.credentials || {}) };
-      const extra = {
-        ...(account.extra && typeof account.extra === "object" ? account.extra : {}),
-        codex_fingerprint_mode: config.codexFingerprintMode,
-      };
-      if (config.modelWhitelist.length) {
-        credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
+    const uploadable = [];
+    const freeJobs = [];
+    for (const job of downloadable) {
+      const planType = await readExportedAccountPlanType(job.outputPath);
+      if (planType) job.planType = planType;
+      if (isFreePlanType(planType)) freeJobs.push(job);
+      else uploadable.push(job);
+    }
+
+    let reloginStarted = 0;
+    let skippedExpiredWindow = 0;
+    const remoteProxyMapForFree = freeJobs.length > 0 && config.useProxyPoolForLogin && config.proxyPoolMode !== "none"
+      ? await listSub2ApiRemoteProxyIdsByEmail(config)
+      : null;
+    for (const freeJob of freeJobs) {
+      await withEmailJobLock(freeJob.email, async () => {
+        const windowExpired = isFreePlanReloginWindowExpired(freeJob);
+        if (!windowExpired && (freeJob.freePlanReloginCount || 0) < MAX_FREE_PLAN_RELOGINS && canForceRelogin(freeJob)) {
+          let reloginOptions = {};
+          if (config.useProxyPoolForLogin && config.proxyPoolMode !== "none") {
+            const assigned = resolveLoginProxyAssignmentsForJobs(config, [freeJob], remoteProxyMapForFree)[0];
+            assertValidLoginProxyAssignments([freeJob], [assigned], poolRefresh);
+            reloginOptions = applyAssignedLoginProxyToOptions({}, assigned, freeJob);
+          }
+          freeJob.freePlanReloginCount = Number(freeJob.freePlanReloginCount || 0) + 1;
+          freeJob.autoUploadSub2Api = true;
+          freeJob.autoUploadSub2ApiConfig = config;
+          freeJob.autoUploadStatus = "pending";
+          freeJob.autoUploadError = null;
+          await forceReloginJob(freeJob, reloginOptions, { freePlanRetry: true });
+          reloginStarted += 1;
+        } else {
+          if (windowExpired) skippedExpiredWindow += 1;
+          freeJob.autoUploadSub2Api = false;
+          freeJob.autoUploadSub2ApiConfig = null;
+          freeJob.autoUploadStatus = "skipped";
+          freeJob.autoUploadError = windowExpired
+            ? "距离登录时间已超过 5 小时，获取到 free 账号，不再自动重登，已阻止上传 Sub2API"
+            : `已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍为 free 账号，已阻止上传 Sub2API`;
+          touch(freeJob);
+          await saveJobMetadata(freeJob);
+        }
+      });
+    }
+
+    if (uploadable.length === 0) {
+      if (reloginStarted > 0) {
+        sendJson(res, 200, {
+          selected: selected.length,
+          uploaded: 0,
+          skipped: selected.length - downloadable.length,
+          skippedFree: freeJobs.length,
+          reloginStarted,
+          groupIds: config.groupIds,
+          result: { success: 0, failed: 0 },
+        });
+        return;
       }
-      return {
-        ...accountData,
-        credentials,
-        extra,
-        status: "active",
-        schedulable: true,
-        group_ids: config.groupIds.length ? config.groupIds : (account.group_ids || []),
-        ...(config.proxyId ? { proxy_id: config.proxyId } : {}),
-        ...(config.concurrency !== null ? { concurrency: config.concurrency } : {}),
-        ...(config.loadFactor !== null ? { load_factor: config.loadFactor } : {}),
-        ...(config.priority !== null ? { priority: config.priority } : {}),
-      };
-    });
-    const result = await requestSub2Api(config, "/api/v1/admin/accounts/batch", {
-      method: "POST",
-      headers: { "Idempotency-Key": idempotencyKey },
-      body: JSON.stringify({ accounts }),
-    });
+      throw httpError(
+        409,
+        skippedExpiredWindow === freeJobs.length
+          ? "选中的账号均为 free 账号且距离登录时间已超过 5 小时，不再自动重登并已阻止上传 Sub2API"
+          : `选中的账号均为 free 账号（已超过重登限制），已阻止直接上传 Sub2API`,
+      );
+    }
+
+    const result = await uploadJobsToSub2Api(uploadable, config);
 
     sendJson(res, 200, {
       selected: selected.length,
-      uploaded: downloadable.length,
+      uploaded: uploadable.length,
       skipped: selected.length - downloadable.length,
+      skippedFree: freeJobs.length,
+      reloginStarted,
       groupIds: config.groupIds,
+      proxyPoolRefreshed: poolRefresh.refreshed,
+      proxyPoolCount: poolRefresh.count,
       result,
     });
     return;
@@ -492,10 +717,43 @@ async function handleApi(req, res, requestUrl) {
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/monitor") {
     const body = await readJson(req);
-    if (body.enabled) {
+    if (Array.isArray(body.profiles)) {
+      const nextConfigs = [];
+      for (let i = 0; i < body.profiles.length; i += 1) {
+        const entry = body.profiles[i];
+        if (!entry || typeof entry !== "object") continue;
+        const rawEntryConfig = entry.config && typeof entry.config === "object" ? entry.config : entry;
+        const profileEnabled = entry.enabled !== undefined ? Boolean(entry.enabled) : Boolean(entry.monitorEnabled);
+        if (!profileEnabled) {
+          const optionalCfg = resolveOptionalSub2ApiUploadConfig(rawEntryConfig);
+          if (optionalCfg && !latestSub2ApiUploadConfig) latestSub2ApiUploadConfig = optionalCfg;
+          continue;
+        }
+        const normalized = normalizeSub2ApiConfig(rawEntryConfig);
+        const profileId = String(entry.id || `pool-${i + 1}`).trim().slice(0, 64) || `pool-${i + 1}`;
+        const profileName = String(entry.name || `池子 ${i + 1}`).trim().slice(0, 64) || `池子 ${i + 1}`;
+        nextConfigs.push({ ...normalized, id: profileId, name: profileName, enabled: true });
+      }
+      sub2ApiMonitorConfigs = nextConfigs;
+      sub2ApiMonitorConfig = nextConfigs[0] || null;
+      const preferredActive = resolveOptionalSub2ApiUploadConfig(body.config);
+      if (preferredActive) latestSub2ApiUploadConfig = preferredActive;
+      else if (sub2ApiMonitorConfig) latestSub2ApiUploadConfig = sub2ApiMonitorConfig;
+    } else if (body.enabled) {
       const config = normalizeSub2ApiConfig(body.config);
-      sub2ApiMonitorConfig = { ...config, enabled: true };
+      const entry = {
+        ...config,
+        id: String(body.id || "default").trim().slice(0, 64) || "default",
+        name: String(body.name || "默认池子").trim().slice(0, 64) || "默认池子",
+        enabled: true,
+      };
+      sub2ApiMonitorConfigs = [entry];
+      sub2ApiMonitorConfig = entry;
+      latestSub2ApiUploadConfig = config;
     } else {
+      const optionalConfig = resolveOptionalSub2ApiUploadConfig(body.config);
+      if (optionalConfig) latestSub2ApiUploadConfig = optionalConfig;
+      sub2ApiMonitorConfigs = [];
       sub2ApiMonitorConfig = null;
     }
     sub2ApiMonitorState.lastError = null;
@@ -506,7 +764,7 @@ async function handleApi(req, res, requestUrl) {
   }
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/monitor/check") {
-    if (!sub2ApiMonitorConfig?.enabled) throw httpError(409, "请先启用 Sub2API 号池监控");
+    if (!sub2ApiMonitorConfigs.some((item) => item.enabled)) throw httpError(409, "请先启用 Sub2API 号池监控");
     const result = await runSub2ApiMonitor("manual");
     sendJson(res, 200, { ...publicSub2ApiMonitorState(), result });
     return;
@@ -569,19 +827,22 @@ async function handleApi(req, res, requestUrl) {
   }
   if (req.method === "POST" && action === "retry") {
     const body = await readJson(req);
-    await withEmailJobLock(job.email, () => retryJob(job, body));
+    const { effectiveOptions, loginAssignments } = await prepareBatchAutoUploadOptions(body, [job]);
+    await withEmailJobLock(job.email, () => retryJob(job, applyAssignedLoginProxyToOptions(effectiveOptions, loginAssignments[0], job)));
     sendJson(res, 200, { job: publicJob(job) });
     return;
   }
   if (req.method === "POST" && action === "regenerate") {
     const body = await readJson(req);
-    await withEmailJobLock(job.email, () => regenerateJob(job, body));
+    const { effectiveOptions, loginAssignments } = await prepareBatchAutoUploadOptions(body, [job]);
+    await withEmailJobLock(job.email, () => regenerateJob(job, applyAssignedLoginProxyToOptions(effectiveOptions, loginAssignments[0], job)));
     sendJson(res, 200, { job: publicJob(job) });
     return;
   }
   if (req.method === "POST" && action === "relogin") {
     const body = await readJson(req);
-    await withEmailJobLock(job.email, () => forceReloginJob(job, body));
+    const { effectiveOptions, loginAssignments } = await prepareBatchAutoUploadOptions(body, [job]);
+    await withEmailJobLock(job.email, () => forceReloginJob(job, applyAssignedLoginProxyToOptions(effectiveOptions, loginAssignments[0], job)));
     sendJson(res, 200, { job: publicJob(job) });
     return;
   }
@@ -607,13 +868,66 @@ async function handleApi(req, res, requestUrl) {
   sendJson(res, 405, { error: "Method not allowed" });
 }
 
-async function sendJobsPage(res, requestedPage, emailFilter = null) {
+function isAuthRunningStatus(status) {
+  return ["queued", "starting", "refreshing", "totp_starting", "password_add_starting", "working", "finalizing"].includes(status);
+}
+
+function isAuthAttentionStatus(status) {
+  return ["email_otp", "password", "mfa_otp", "totp_setup_otp", "phone", "phone_otp"].includes(status);
+}
+
+function isAuthFailedFilterJob(job) {
+  return ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)
+    || job.autoUploadStatus === "failed"
+    || Boolean(job.autoRepairBlocked);
+}
+
+function isDeletableFailedAuthJob(job) {
+  if (isActive(job.status)) return false;
+  return ["failed", "canceled", "reauth_required"].includes(job.status) || Boolean(job.autoRepairBlocked);
+}
+
+function normalizeAuthStatusFilter(value) {
+  const raw = String(value || "all").trim().toLowerCase();
+  return ["all", "running", "attention", "completed", "failed"].includes(raw) ? raw : "all";
+}
+
+function matchesAuthStatusFilter(job, statusFilter) {
+  if (statusFilter === "running") return isAuthRunningStatus(job.status);
+  if (statusFilter === "attention") return isAuthAttentionStatus(job.status);
+  if (statusFilter === "completed") return job.status === "completed";
+  if (statusFilter === "failed") return isAuthFailedFilterJob(job);
+  return true;
+}
+
+function matchesAuthSearch(job, search) {
+  if (!search) return true;
+  return job.email.toLowerCase().includes(search) || job.id.toLowerCase().includes(search);
+}
+
+async function sendJobsPage(res, requestedPage, options = {}) {
   await syncCompletedOutputs();
+  const emailFilter = Array.isArray(options) ? options : (options?.emails || null);
+  const statusFilter = normalizeAuthStatusFilter(options?.statusFilter);
+  const search = String(options?.search || "").trim().toLowerCase();
   const allJobs = listUniqueJobs();
   const emailSet = emailFilter?.length ? new Set(emailFilter) : null;
-  const visibleJobs = emailSet
-    ? allJobs.filter((job) => emailSet.has(job.email.toLowerCase()))
-    : allJobs;
+  const baseJobs = allJobs.filter((job) => {
+    if (emailSet && !emailSet.has(job.email.toLowerCase())) return false;
+    if (!matchesAuthSearch(job, search)) return false;
+    return true;
+  });
+  const filterCounts = {
+    all: baseJobs.length,
+    running: baseJobs.filter((job) => isAuthRunningStatus(job.status)).length,
+    attention: baseJobs.filter((job) => isAuthAttentionStatus(job.status)).length,
+    completed: baseJobs.filter((job) => job.status === "completed").length,
+    failed: baseJobs.filter(isAuthFailedFilterJob).length,
+    deletableFailed: baseJobs.filter(isDeletableFailedAuthJob).length,
+  };
+  const visibleJobs = statusFilter === "all"
+    ? baseJobs
+    : baseJobs.filter((job) => matchesAuthStatusFilter(job, statusFilter));
   const total = visibleJobs.length;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const page = Math.min(requestedPage, totalPages);
@@ -622,11 +936,20 @@ async function sendJobsPage(res, requestedPage, emailFilter = null) {
     jobs: visibleJobs.slice(start, start + PAGE_SIZE).map(publicJob),
     selection: visibleJobs.map(publicSelectionJob),
     pagination: { page, pageSize: PAGE_SIZE, total, totalPages, totalAll: allJobs.length },
-    filter: { active: Boolean(emailSet), requested: emailFilter?.length || 0, matched: total },
+    filter: {
+      active: Boolean(emailSet),
+      requested: emailFilter?.length || 0,
+      matched: total,
+      statusFilter,
+      search,
+    },
+    filterCounts,
     stats: {
       active: allJobs.filter(occupiesActiveSlot).length,
       queued: allJobs.filter((job) => job.status === "queued").length,
       completed: allJobs.filter((job) => job.status === "completed").length,
+      failed: allJobs.filter(isAuthFailedFilterJob).length,
+      deletableFailed: allJobs.filter(isDeletableFailedAuthJob).length,
     },
   });
 }
@@ -643,7 +966,7 @@ function normalizeEmailFilter(value) {
   return [...unique];
 }
 
-async function startJob(email, credentials = {}, proxyUrl = null) {
+async function startJob(email, credentials = {}, proxyUrl = null, options = {}) {
   const { loginMode, mailApiUrl, mailRequestBody, password, totpSecret } = normalizeLoginCredentials(credentials);
   await saveStoredLoginCredentials(email, { password, totpSecret, proxyUrl });
   const id = crypto.randomUUID();
@@ -669,7 +992,9 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     checkpointPath,
     totpResultPath,
     passwordAddResultPath,
-    logs: "",
+    logs: options.sub2apiProxyId && options.sub2apiProxyLabel
+      ? `[proxy-pool] 已从 Sub2API 代理池分配登录代理：${options.sub2apiProxyLabel}（ID: ${options.sub2apiProxyId}）\n`
+      : "",
     lastError: null,
     child: null,
     parserTail: "",
@@ -680,6 +1005,8 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     hasPasswordCredential: Boolean(password),
     hasTotpCredential: Boolean(totpSecret),
     proxyUrl,
+    sub2apiProxyId: Number(options.sub2apiProxyId || 0) || 0,
+    sub2apiProxyLabel: options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null,
     mailApiUrl,
     mailRequestBody,
     mailSeenCandidateKeys: new Set(),
@@ -716,6 +1043,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     proxyConnectionFailureCount: 0,
     proxyRiskRestarting: false,
     proxySessionAttemptIds: new Set(),
+    proxyCheckFailedIds: new Set(),
     proxyAttemptParserTail: "",
     queueRunId: null,
     lastAuthAutomated: false,
@@ -732,6 +1060,14 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     autoRepairPendingAccountIds: [],
     autoRepairPendingBackend: null,
     autoRepairOperation: null,
+    autoUploadSub2Api: Boolean(options.autoUploadSub2Api),
+    autoUploadSub2ApiConfig: options.autoUploadSub2ApiConfig || null,
+    autoUploadStatus: options.autoUploadSub2Api ? "pending" : "idle",
+    autoUploadError: null,
+    autoUploadedAt: null,
+    planType: null,
+    firstLoginAt: null,
+    freePlanReloginCount: 0,
     ...newSmsState(),
   };
   beginAuthorizationAutomationAttempt(job, "initial");
@@ -779,6 +1115,7 @@ async function prepareAndLaunchJob(job, mode, queueRunId) {
   try {
     if (["full", "totp_setup", "password_add"].includes(mode) && job.mailApiUrl) await loadMailboxBaseline(job);
     if (!isActive(job.status) || job.status === "queued" || job.queueRunId !== queueRunId) return;
+    replacePausedLoginProxy(job);
     launchJob(job, { mode });
   } catch (error) {
     if (mode === "totp_setup") {
@@ -918,13 +1255,60 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
   }
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
     if (mode === "full") completeAuthorizationAutomationAttempt(job);
+    const planType = await readExportedAccountPlanType(job.outputPath);
+    job.planType = planType || null;
+    const nowIso = new Date().toISOString();
+    const freeReloginWindowExpired = isFreePlanReloginWindowExpired(job);
+    if (!job.firstLoginAt) job.firstLoginAt = nowIso;
+    if (isFreePlanType(planType)) {
+      if (!freeReloginWindowExpired && Number(job.freePlanReloginCount || 0) < MAX_FREE_PLAN_RELOGINS) {
+        job.freePlanReloginCount = Number(job.freePlanReloginCount || 0) + 1;
+        job.loginCheckpointAvailable = false;
+        job.status = "completed";
+        const preservedAutoRepair = job.autoRepairOperation || null;
+        await forceReloginJob(job, {}, { autoRepair: preservedAutoRepair, freePlanRetry: true });
+        scheduleQueuedJobs();
+        return;
+      }
+      job.loginCheckpointAvailable = false;
+      job.status = "completed";
+      job.completedAt = nowIso;
+      job.autoUploadSub2Api = false;
+      job.autoUploadSub2ApiConfig = null;
+      job.autoUploadStatus = "skipped";
+      if (freeReloginWindowExpired) {
+        job.autoUploadError = "距离登录时间已超过 5 小时，重登获取到 free 账号，不再自动重登，已跳过上传 Sub2API";
+        job.prompt = "距离登录已超 5 小时且为 free 账号，不再重登";
+        appendJobLog(
+          job,
+          "[plan-check] 距离登录时间已超过 5 小时，本次重登获取到 free 账号，不再自动重登并跳过上传 Sub2API。\n",
+        );
+      } else {
+        job.autoUploadError = `已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍为 free 账号，已跳过上传 Sub2API`;
+        job.prompt = `已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍为 free 账号，未上传 Sub2API`;
+        appendJobLog(
+          job,
+          `[plan-check] 已自动重登 ${MAX_FREE_PLAN_RELOGINS} 次仍获取到 free 账号，已停止重登并跳过上传 Sub2API。\n`,
+        );
+      }
+      touch(job);
+      await saveJobMetadata(job);
+      if (job.autoRepairOperation) {
+        await finishSub2ApiAutoRepairFailure(job, job.autoUploadError);
+      }
+      scheduleQueuedJobs();
+      return;
+    }
+
+    job.freePlanReloginCount = 0;
     job.loginCheckpointAvailable = false;
     job.status = "completed";
     job.prompt = "授权完成，可以下载导入文件";
-    job.completedAt = new Date().toISOString();
+    job.completedAt = nowIso;
     touch(job);
     await saveJobMetadata(job);
-    await finishSub2ApiAutoRepairSuccess(job);
+    const repaired = await finishSub2ApiAutoRepairSuccess(job);
+    if (!repaired) await finishSub2ApiAutoUpload(job);
     scheduleQueuedJobs();
     return;
   }
@@ -965,7 +1349,14 @@ async function retryJob(job, options = {}) {
   const retryingSecurityCheck = Boolean(job.securityCheckRequired);
   if (Object.hasOwn(options, "proxyUrl")) {
     job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
-    const persisted = await saveStoredLoginCredentials(job.email, job);
+    if (Object.hasOwn(options, "sub2apiProxyId")) {
+      job.sub2apiProxyId = Number(options.sub2apiProxyId || 0) || 0;
+      job.sub2apiProxyLabel = options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null;
+    } else if (!options.preserveSub2ApiProxy) {
+      job.sub2apiProxyId = 0;
+      job.sub2apiProxyLabel = null;
+    }
+    await saveStoredLoginCredentials(job.email, job);
   }
   const resumingCheckpoint = job.status === "resume_available"
     || (retryingSecurityCheck && await fileExists(job.checkpointPath));
@@ -991,12 +1382,15 @@ async function retryJob(job, options = {}) {
   job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
+  job.proxyCheckFailedIds.clear();
   job.proxyAttemptParserTail = "";
   job.mailCandidateCounts.clear();
   clearAutoRepairBlock(job);
   job.autoRepairOperation = null;
   job.autoRepairPendingAccountIds = [];
   job.autoRepairPendingBackend = null;
+  job.freePlanReloginCount = 0;
+  applyOptionalAutoUploadOption(job, options);
   beginAuthorizationAutomationAttempt(job, "manual_retry");
   recordJobOperation(job, resumingCheckpoint ? "resume" : "reauthorize");
   appendJobLog(
@@ -1014,6 +1408,13 @@ async function regenerateJob(job, options = {}) {
   }
   if (Object.hasOwn(options, "proxyUrl")) {
     job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (Object.hasOwn(options, "sub2apiProxyId")) {
+      job.sub2apiProxyId = Number(options.sub2apiProxyId || 0) || 0;
+      job.sub2apiProxyLabel = options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null;
+    } else if (!options.preserveSub2ApiProxy) {
+      job.sub2apiProxyId = 0;
+      job.sub2apiProxyLabel = null;
+    }
     await saveStoredLoginCredentials(job.email, job);
   }
   job.lastError = null;
@@ -1029,7 +1430,10 @@ async function regenerateJob(job, options = {}) {
   job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
+  job.proxyCheckFailedIds.clear();
   job.proxyAttemptParserTail = "";
+  job.freePlanReloginCount = 0;
+  applyOptionalAutoUploadOption(job, options);
   recordJobOperation(job, "reauthorize");
   appendJobLog(job, `\n[refresh] 第 ${job.attempt} 次生成：优先使用已有刷新令牌。\n`);
   enqueueJob(job, "refresh", "正在使用已有刷新令牌直接生成新授权");
@@ -1045,6 +1449,13 @@ async function forceReloginJob(job, options = {}, context = {}) {
   }
   if (Object.hasOwn(options, "proxyUrl")) {
     job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (Object.hasOwn(options, "sub2apiProxyId")) {
+      job.sub2apiProxyId = Number(options.sub2apiProxyId || 0) || 0;
+      job.sub2apiProxyLabel = options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null;
+    } else if (!options.preserveSub2ApiProxy) {
+      job.sub2apiProxyId = 0;
+      job.sub2apiProxyLabel = null;
+    }
     await saveStoredLoginCredentials(job.email, job);
   }
   stopMailPolling(job);
@@ -1073,28 +1484,48 @@ async function forceReloginJob(job, options = {}, context = {}) {
   job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
+  job.proxyCheckFailedIds.clear();
   job.proxyAttemptParserTail = "";
   job.mailCandidateCounts.clear();
   job.attempt += 1;
-  if (!context.autoRepair) {
+  if (!context.autoRepair && !context.freePlanRetry) {
     clearAutoRepairBlock(job);
     job.autoRepairPendingAccountIds = [];
     job.autoRepairPendingBackend = null;
+    job.freePlanReloginCount = 0;
+    applyOptionalAutoUploadOption(job, options);
   }
   job.autoRepairOperation = context.autoRepair || null;
-  if (context.autoRepair) {
+  if (context.autoRepair && !context.freePlanRetry) {
     job.autoRepairLastAttemptAt = new Date().toISOString();
     job.autoRepairLastError = null;
     job.autoRepairPendingAccountIds = [...new Set(context.autoRepair.accountIds || [])];
     job.autoRepairPendingBackend = context.autoRepair.backend || null;
   }
-  beginAuthorizationAutomationAttempt(job, context.autoRepair ? "sub2api_monitor" : "manual_relogin");
-  recordJobOperation(job, context.autoRepair ? "automatic_relogin" : "relogin");
-  appendJobLog(job, `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录。\n`);
+  beginAuthorizationAutomationAttempt(
+    job,
+    context.freePlanRetry ? "free_plan_relogin" : (context.autoRepair ? "sub2api_monitor" : "manual_relogin"),
+  );
+  recordJobOperation(
+    job,
+    context.freePlanRetry ? "free_plan_relogin" : (context.autoRepair ? "automatic_relogin" : "relogin"),
+  );
+  appendJobLog(
+    job,
+    context.freePlanRetry
+      ? `\n[plan-check] 第 ${job.attempt} 次授权：检测到获取到 free 账号，暂不上传 Sub2API，正在自动重登（第 ${job.freePlanReloginCount}/${MAX_FREE_PLAN_RELOGINS} 次）。\n`
+      : `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录${job.sub2apiProxyId && job.sub2apiProxyLabel ? `（${options.sub2apiProxyReused ? "沿用原" : "使用"} Sub2API 代理 ${job.sub2apiProxyLabel} / #${job.sub2apiProxyId}）` : ""}。\n`,
+  );
   if (job.hasTotpCredential && !job.totpSecret) {
     appendJobLog(job, "[mfa] 本地未能读取已记录的 2FA 密钥，遇到 2FA 时需要手动输入验证码。\n");
   }
-  enqueueJob(job, "full", "正在强制重新登录并完成授权");
+  enqueueJob(
+    job,
+    "full",
+    context.freePlanRetry
+      ? `检测到 free 账号，正在自动重登（第 ${job.freePlanReloginCount}/${MAX_FREE_PLAN_RELOGINS} 次）`
+      : "正在强制重新登录并完成授权",
+  );
 }
 
 async function reloadMissingJobCredentials(job) {
@@ -1131,6 +1562,13 @@ async function startTotpSetup(job, options = {}) {
   }
   if (Object.hasOwn(options, "proxyUrl")) {
     job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (Object.hasOwn(options, "sub2apiProxyId")) {
+      job.sub2apiProxyId = Number(options.sub2apiProxyId || 0) || 0;
+      job.sub2apiProxyLabel = options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null;
+    } else if (!options.preserveSub2ApiProxy) {
+      job.sub2apiProxyId = 0;
+      job.sub2apiProxyLabel = null;
+    }
     await saveStoredLoginCredentials(job.email, job);
   }
   stopMailPolling(job);
@@ -1152,6 +1590,7 @@ async function startTotpSetup(job, options = {}) {
   job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
+  job.proxyCheckFailedIds.clear();
   job.proxyAttemptParserTail = "";
   job.lastError = null;
   job.parserTail = "";
@@ -1171,6 +1610,13 @@ async function startPasswordAdd(job, options = {}) {
   }
   if (Object.hasOwn(options, "proxyUrl")) {
     job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (Object.hasOwn(options, "sub2apiProxyId")) {
+      job.sub2apiProxyId = Number(options.sub2apiProxyId || 0) || 0;
+      job.sub2apiProxyLabel = options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null;
+    } else if (!options.preserveSub2ApiProxy) {
+      job.sub2apiProxyId = 0;
+      job.sub2apiProxyLabel = null;
+    }
     await saveStoredLoginCredentials(job.email, job);
   }
   stopMailPolling(job);
@@ -1190,6 +1636,7 @@ async function startPasswordAdd(job, options = {}) {
   job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
+  job.proxyCheckFailedIds.clear();
   job.proxyAttemptParserTail = "";
   job.lastError = null;
   job.parserTail = "";
@@ -1462,6 +1909,7 @@ function consumeOutput(job, rawText) {
   if (scan.includes("[proxy-risk-retry]")) {
     void restartAfterProxyRisk(job, {
       connectionFailure: scan.includes("PROXY_CONNECTION_RETRY"),
+      checkFailure: /PROXY_CHECK_FAILED:\s*([^\r\n]+)/.exec(scan)?.[1].trim().slice(0, 200) || "",
     }).catch((error) => {
       finishProxyRiskRetries(job, `自动更换代理会话失败：${error.message}`);
     });
@@ -1686,13 +2134,49 @@ async function restartAfterProxyRisk(job, options = {}) {
       const fallbackProfile = await directTlsProfileProbe.resolve();
       appendJobLog(job, `[tls] Cloudflare 求解未完成，正在启用直连 TLS 指纹筛选兜底（${fallbackProfile}）。\n`);
     } else if (!proxySupportsSessionRotation(job.proxyUrl)) {
-      finishProxyRiskRetries(
-        job,
-        "当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试",
+      const poolConfig = loginProxyPoolConfig(job);
+      const canSwitchSub2ApiPool = Boolean(
+        job.sub2apiProxyId > 0
+        && poolConfig?.useProxyPoolForLogin
+        && sub2ApiProxyPoolIds(poolConfig).length > 1,
       );
-      return;
+      const failurePrefix = options.checkFailure ? `${options.checkFailure}；` : "";
+      if (!canSwitchSub2ApiPool) {
+        finishProxyRiskRetries(
+          job,
+          `${failurePrefix}当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试`,
+        );
+        return;
+      }
+      pauseSub2ApiProxy(poolConfig, job.sub2apiProxyId);
+      if (options.checkFailure) job.proxyCheckFailedIds.add(job.sub2apiProxyId);
+      if ((job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
+        finishProxyRiskRetries(
+          job,
+          `${failurePrefix}代理池节点已自动切换 ${MAX_PROXY_RISK_RETRIES} 次，仍然${options.checkFailure ? "没有检测通过的代理" : "触发安全校验"}`,
+        );
+        return;
+      }
+      const nextAssigned = pickSub2ApiFailoverProxy(poolConfig, job);
+      if (!nextAssigned) {
+        finishProxyRiskRetries(
+          job,
+          `${failurePrefix}Sub2API 代理池中没有其他可用的代理节点，请检查代理池配置后重试`,
+        );
+        return;
+      }
+      const failedLabel = `${job.sub2apiProxyLabel || "当前节点"} (#${job.sub2apiProxyId})`;
+      job.proxyRiskRetryCount = (job.proxyRiskRetryCount || 0) + 1;
+      job.proxyUrl = nextAssigned.proxyUrl;
+      job.sub2apiProxyId = nextAssigned.id;
+      job.sub2apiProxyLabel = nextAssigned.label;
+      appendJobLog(
+        job,
+        `[proxy] 代理池节点 ${failedLabel} ${options.checkFailure ? "检测失败" : "触发风控或连接异常"}，已排到队尾并暂停使用 ${formatProxyPauseDuration()}；`
+          + `已自动切换至 ${nextAssigned.label} (#${nextAssigned.id}) 重试（${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}）。\n`,
+      );
     }
-    if ((job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
+    if (proxySupportsSessionRotation(job.proxyUrl) && (job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
       finishProxyRiskRetries(job, `代理会话已自动更换 ${MAX_PROXY_RISK_RETRIES} 次，仍然触发安全校验`);
       return;
     }
@@ -1715,6 +2199,7 @@ async function restartAfterProxyRisk(job, options = {}) {
     const restartRunId = job.runId;
     job.child?.kill("SIGTERM");
     job.child = null;
+    if (job.sub2apiProxyId > 0) await saveStoredLoginCredentials(job.email, job).catch(() => {});
     if (mode === "full") await removePrivateFile(job.checkpointPath);
     job.parserTail = "";
     job.lastError = null;
@@ -1722,7 +2207,7 @@ async function restartAfterProxyRisk(job, options = {}) {
     job.phoneError = null;
     job.securityCheckRequired = false;
     job.restartRequired = false;
-    appendJobLog(
+    if (!options.checkFailure) appendJobLog(
       job,
       options.connectionFailure
         ? `[proxy] 代理连接失败，HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}；连接失败 ${job.proxyConnectionFailureCount}/${MAX_PROXY_CONNECTION_FAILURES}。\n`
@@ -1746,6 +2231,8 @@ async function restartAfterProxyRisk(job, options = {}) {
       mode,
       options.connectionFailure
         ? `代理连接失败，正在更换会话；HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}`
+        : options.checkFailure
+          ? `代理检测失败，已换用新代理重试（${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}）`
         : `代理触发安全校验，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话`,
     );
   } finally {
@@ -2363,23 +2850,38 @@ async function buildSub2ApiUploadPayload(downloadable) {
   };
 }
 
-function normalizeSub2ApiConfig(value) {
-  const config = value && typeof value === "object" ? value : {};
-  const baseUrl = String(config.baseUrl || "").trim().replace(/\/+$/, "");
-  const adminApiKey = String(config.adminApiKey || "").trim();
-  if (!baseUrl) throw httpError(400, "请填写 Sub2API 后端地址");
+function normalizeSub2ApiBaseUrl(rawValue) {
+  const raw = String(rawValue || "").trim();
+  if (!raw) throw httpError(400, "请填写 Sub2API 后端地址");
   let parsed;
   try {
-    parsed = new URL(baseUrl);
+    parsed = new URL(raw);
   } catch {
     throw httpError(400, "Sub2API 后端地址格式不正确");
   }
   if (!["http:", "https:"].includes(parsed.protocol)) {
     throw httpError(400, "Sub2API 后端地址必须使用 HTTP 或 HTTPS");
   }
+  const cleanPath = parsed.pathname
+    .replace(/\/+$/, "")
+    .replace(/\/api\/v1(?:\/admin(?:\/.*)?)?$/i, "")
+    .replace(/\/admin(?:\/(?:groups|accounts|proxies|dashboard|settings|users|keys|logs))?$/i, "");
+  return `${parsed.origin}${cleanPath}`.replace(/\/+$/, "");
+}
+
+function normalizeSub2ApiEndpointConfig(value) {
+  const config = value && typeof value === "object" ? value : {};
+  const baseUrl = normalizeSub2ApiBaseUrl(config.baseUrl);
+  const adminApiKey = String(config.adminApiKey || "").trim();
   if (!adminApiKey || adminApiKey.length > 512 || /[\r\n]/.test(adminApiKey)) {
     throw httpError(400, "请填写有效的 Sub2API 管理员 API Key");
   }
+  return { baseUrl, adminApiKey };
+}
+
+function normalizeSub2ApiConfig(value) {
+  const config = value && typeof value === "object" ? value : {};
+  const { baseUrl, adminApiKey } = normalizeSub2ApiEndpointConfig(config);
   const rawGroupIds = Array.isArray(config.groupIds)
     ? config.groupIds
     : String(config.groupId || "").trim() ? [config.groupId] : [];
@@ -2389,20 +2891,49 @@ function normalizeSub2ApiConfig(value) {
     }
     return Number(value);
   });
-  const proxyText = String(config.proxyId || "").trim();
-  if (proxyText && (!/^\d+$/.test(proxyText) || Number(proxyText) <= 0 || Number(proxyText) > Number.MAX_SAFE_INTEGER)) {
-    throw httpError(400, "代理 ID 无效");
+  const rawProxyIds = Array.isArray(config.proxyIds)
+    ? config.proxyIds
+    : String(config.proxyId || "").trim() ? [config.proxyId] : [];
+  const proxyIds = [...new Set(rawProxyIds.map((value) => String(value).trim()).filter(Boolean))].map((value) => {
+    if (!/^\d+$/.test(value) || Number(value) <= 0 || Number(value) > Number.MAX_SAFE_INTEGER) {
+      throw httpError(400, "代理 ID 无效");
+    }
+    return Number(value);
+  });
+  const proxyId = proxyIds[0] || 0;
+  const rawProxyPoolMode = String(config.proxyPoolMode || "").trim().toLowerCase();
+  let proxyPoolMode;
+  if (["auto_all", "selected", "none"].includes(rawProxyPoolMode)) {
+    proxyPoolMode = rawProxyPoolMode;
+  } else if (config.autoRefreshProxyPool === true) {
+    proxyPoolMode = "auto_all";
+  } else {
+    proxyPoolMode = proxyIds.length > 0 ? "selected" : "none";
   }
-  const proxyId = proxyText ? Number(proxyText) : 0;
   const concurrency = parseOptionalSub2ApiInteger(config.concurrency, "并发数", 0, 10000);
   const loadFactor = parseOptionalSub2ApiInteger(config.loadFactor, "负载因子", 0, 10000);
   const priority = parseOptionalSub2ApiInteger(config.priority, "优先级", 0, 10000);
   const modelWhitelist = parseSub2ApiModelWhitelist(config.modelWhitelist);
-  const codexFingerprintMode = String(config.codexFingerprintMode || "session").trim().toLowerCase();
+  const codexFingerprintMode = String(config.codexFingerprintMode || SUB2API_EXTRA_DEFAULTS.codex_fingerprint_mode).trim().toLowerCase();
   if (!["off", "device", "session", "full"].includes(codexFingerprintMode)) {
     throw httpError(400, "Codex 指纹收敛模式无效");
   }
-  return { baseUrl, adminApiKey, groupIds, proxyId, concurrency, loadFactor, priority, modelWhitelist, codexFingerprintMode };
+  const useProxyPoolForLogin = proxyPoolMode !== "none"
+    && (Object.hasOwn(config, "useProxyPoolForLogin") ? config.useProxyPoolForLogin === true : true);
+  return {
+    baseUrl,
+    adminApiKey,
+    groupIds,
+    proxyIds: proxyPoolMode === "none" ? [] : proxyIds,
+    proxyId: proxyPoolMode === "none" ? 0 : proxyId,
+    proxyPoolMode,
+    useProxyPoolForLogin,
+    concurrency,
+    loadFactor,
+    priority,
+    modelWhitelist,
+    codexFingerprintMode,
+  };
 }
 
 function readDurationEnv(name, fallback, minimum) {
@@ -2465,9 +2996,35 @@ async function performSub2ApiRequest(config, endpoint, options = {}) {
       payload = null;
     }
     if (!response.ok) {
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get("location");
+        const error = httpError(
+          502,
+          `Sub2API 返回 HTTP ${response.status} 重定向${location ? `（目标：${location}），请检查后端地址协议或域名` : ""}`,
+        );
+        error.remoteStatus = response.status;
+        throw error;
+      }
       const message = sub2ApiResponseMessage(payload, text).slice(0, 500);
       const error = httpError(502, `Sub2API 返回 HTTP ${response.status}${message ? `：${message}` : ""}`);
       error.remoteStatus = response.status;
+      throw error;
+    }
+    if (text && text.trim() && payload === null) {
+      throw httpError(502, "Sub2API 返回了非 JSON 响应，请检查后端地址是否为站点根地址（不要包含 /admin 页面路径）");
+    }
+    if (
+      payload
+      && typeof payload === "object"
+      && !Array.isArray(payload)
+      && typeof payload.code === "number"
+      && payload.code !== 0
+      && payload.code !== 200
+      && payload.data == null
+    ) {
+      const message = sub2ApiResponseMessage(payload, text).slice(0, 300);
+      const error = httpError(502, `Sub2API 返回错误 (${payload.code})${message ? `：${message}` : ""}`);
+      error.remoteStatus = payload.code;
       throw error;
     }
     return payload;
@@ -2490,11 +3047,57 @@ function sub2ApiResponseMessage(payload, text) {
     : extractResponseMessage(text);
 }
 
+function serializeSub2ApiConfigForMonitor(cfg) {
+  return {
+    id: cfg.id || "default",
+    name: cfg.name || "默认池子",
+    enabled: Boolean(cfg.enabled),
+    baseUrl: cfg.baseUrl,
+    adminApiKey: cfg.adminApiKey,
+    groupIds: cfg.groupIds,
+    proxyIds: cfg.proxyIds,
+    proxyId: cfg.proxyId,
+    proxyPoolMode: cfg.proxyPoolMode,
+    useProxyPoolForLogin: Boolean(cfg.useProxyPoolForLogin),
+    concurrency: cfg.concurrency,
+    loadFactor: cfg.loadFactor,
+    priority: cfg.priority,
+    modelWhitelist: cfg.modelWhitelist,
+    codexFingerprintMode: cfg.codexFingerprintMode,
+  };
+}
+
 async function loadSub2ApiMonitorConfiguration() {
   try {
     const saved = JSON.parse(await fs.readFile(SUB2API_MONITOR_PATH, "utf8"));
-    const config = normalizeSub2ApiConfig(saved.config);
-    sub2ApiMonitorConfig = { ...config, enabled: saved.enabled === true };
+    const loadedConfigs = [];
+    if (Array.isArray(saved.profiles) && saved.profiles.length > 0) {
+      for (let i = 0; i < saved.profiles.length; i += 1) {
+        const entry = saved.profiles[i];
+        if (!entry || typeof entry !== "object") continue;
+        try {
+          const normalized = normalizeSub2ApiConfig(entry.config || entry);
+          if (entry.enabled !== false) {
+            loadedConfigs.push({
+              ...normalized,
+              id: String(entry.id || `pool-${i + 1}`),
+              name: String(entry.name || `池子 ${i + 1}`),
+              enabled: true,
+            });
+          }
+        } catch {}
+      }
+    } else if (saved.config) {
+      const config = normalizeSub2ApiConfig(saved.config);
+      loadedConfigs.push({
+        ...config,
+        id: "default",
+        name: "默认池子",
+        enabled: saved.enabled === true,
+      });
+    }
+    sub2ApiMonitorConfigs = loadedConfigs.filter((item) => item.enabled);
+    sub2ApiMonitorConfig = sub2ApiMonitorConfigs[0] || loadedConfigs[0] || null;
     sub2ApiMonitorState.lastCheckAt = saved.state?.lastCheckAt || null;
     sub2ApiMonitorState.lastError = saved.state?.lastError || null;
     sub2ApiMonitorState.lastResult = saved.state?.lastResult && typeof saved.state.lastResult === "object"
@@ -2504,29 +3107,24 @@ async function loadSub2ApiMonitorConfiguration() {
     if (error?.code !== "ENOENT") {
       console.warn(`[warn] Sub2API 号池监控配置无法读取：${String(error?.message || error).slice(0, 180)}`);
     }
+    sub2ApiMonitorConfigs = [];
     sub2ApiMonitorConfig = null;
   }
 }
 
 async function persistSub2ApiMonitorConfiguration() {
-  if (!sub2ApiMonitorConfig) {
+  if (!sub2ApiMonitorConfig && sub2ApiMonitorConfigs.length === 0) {
     await fs.rm(SUB2API_MONITOR_PATH, { force: true });
     return;
   }
+  const primary = sub2ApiMonitorConfigs[0] || sub2ApiMonitorConfig;
+  const serializedPrimary = serializeSub2ApiConfigForMonitor(primary);
+  const { id: _id, name: _name, enabled: _enabled, ...legacyConfigFields } = serializedPrimary;
   const payload = {
-    version: 1,
-    enabled: Boolean(sub2ApiMonitorConfig.enabled),
-    config: {
-      baseUrl: sub2ApiMonitorConfig.baseUrl,
-      adminApiKey: sub2ApiMonitorConfig.adminApiKey,
-      groupIds: sub2ApiMonitorConfig.groupIds,
-      proxyId: sub2ApiMonitorConfig.proxyId,
-      concurrency: sub2ApiMonitorConfig.concurrency,
-      loadFactor: sub2ApiMonitorConfig.loadFactor,
-      priority: sub2ApiMonitorConfig.priority,
-      modelWhitelist: sub2ApiMonitorConfig.modelWhitelist,
-      codexFingerprintMode: sub2ApiMonitorConfig.codexFingerprintMode,
-    },
+    version: 2,
+    enabled: sub2ApiMonitorConfigs.some((item) => item.enabled),
+    config: legacyConfigFields,
+    profiles: sub2ApiMonitorConfigs.map(serializeSub2ApiConfigForMonitor),
     state: {
       lastCheckAt: sub2ApiMonitorState.lastCheckAt,
       lastError: sub2ApiMonitorState.lastError,
@@ -2540,11 +3138,20 @@ async function persistSub2ApiMonitorConfiguration() {
 }
 
 function publicSub2ApiMonitorState() {
+  const activePools = sub2ApiMonitorConfigs.filter((item) => item.enabled);
+  const primary = activePools[0] || sub2ApiMonitorConfig;
   return {
-    configured: Boolean(sub2ApiMonitorConfig?.baseUrl && sub2ApiMonitorConfig?.adminApiKey),
-    enabled: Boolean(sub2ApiMonitorConfig?.enabled),
-    baseUrl: sub2ApiMonitorConfig?.baseUrl || null,
-    groupIds: sub2ApiMonitorConfig?.groupIds || [],
+    configured: Boolean(primary?.baseUrl && primary?.adminApiKey),
+    enabled: activePools.length > 0,
+    poolCount: activePools.length,
+    pools: activePools.map((item) => ({
+      id: item.id,
+      name: item.name,
+      baseUrl: item.baseUrl,
+      groupIds: item.groupIds,
+    })),
+    baseUrl: primary?.baseUrl || null,
+    groupIds: primary?.groupIds || [],
     intervalMinutes: Math.max(1, Math.round(SUB2API_MONITOR_INTERVAL_MS / 60_000)),
     cooldownMinutes: Math.max(1, Math.round(SUB2API_AUTO_REPAIR_COOLDOWN_MS / 60_000)),
     running: sub2ApiMonitorState.running,
@@ -2561,7 +3168,7 @@ function scheduleSub2ApiMonitor() {
     sub2ApiMonitorTimer = null;
   }
   sub2ApiMonitorState.nextCheckAt = null;
-  if (!sub2ApiMonitorConfig?.enabled || shuttingDown) return;
+  if (!sub2ApiMonitorConfigs.some((item) => item.enabled) || shuttingDown) return;
   const interval = Number.isFinite(SUB2API_MONITOR_INTERVAL_MS) && SUB2API_MONITOR_INTERVAL_MS >= 1_000
     ? SUB2API_MONITOR_INTERVAL_MS
     : 5 * 60_000;
@@ -2576,14 +3183,17 @@ function scheduleSub2ApiMonitor() {
 }
 
 async function runSub2ApiMonitor(trigger = "scheduled") {
-  if (!sub2ApiMonitorConfig?.enabled) throw httpError(409, "Sub2API 号池监控未启用");
+  const activeConfigs = sub2ApiMonitorConfigs
+    .filter((item) => item.enabled)
+    .map((item) => ({ ...item, groupIds: [...item.groupIds] }));
+  if (activeConfigs.length === 0) throw httpError(409, "Sub2API 号池监控未启用");
   if (sub2ApiMonitorPromise) return sub2ApiMonitorPromise;
-  const config = { ...sub2ApiMonitorConfig, groupIds: [...sub2ApiMonitorConfig.groupIds] };
   sub2ApiMonitorPromise = (async () => {
     sub2ApiMonitorState.running = true;
     sub2ApiMonitorState.lastError = null;
     const summary = {
       trigger,
+      pools: activeConfigs.length,
       checked: 0,
       matched: 0,
       started: 0,
@@ -2596,62 +3206,99 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
       outsideGroups: 0,
       missingEmail: 0,
     };
+    const seenRemoteAccounts = new Set();
+    const poolErrors = [];
     try {
       await syncCompletedOutputs(true);
-      await retryPendingSub2ApiUploads(config, summary);
-      if (shuttingDown) throw httpError(503, "服务正在关闭，已停止号池巡检");
-      const remoteAccounts = await listSub2ApiErrorAccounts(config);
-      summary.checked = remoteAccounts.length;
-      const grouped = new Map();
-      for (const account of remoteAccounts) {
-        if (!isSub2ApiAccountInMonitoredGroups(account, config.groupIds)) {
-          summary.outsideGroups += 1;
-          continue;
+      for (const config of activeConfigs) {
+        if (shuttingDown) throw httpError(503, "服务正在关闭，已停止号池巡检");
+        try {
+          await retryPendingSub2ApiUploads(config, summary);
+          if (shuttingDown) throw httpError(503, "服务正在关闭，已停止号池巡检");
+          const remoteAccounts = await listSub2ApiErrorAccounts(config);
+          summary.checked += remoteAccounts.length;
+          const grouped = new Map();
+          for (const account of remoteAccounts) {
+            const remoteKey = `${config.baseUrl}#${account?.id}`;
+            if (seenRemoteAccounts.has(remoteKey)) continue;
+            if (!isSub2ApiAccountInMonitoredGroups(account, config.groupIds)) {
+              summary.outsideGroups += 1;
+              continue;
+            }
+            const email = sub2ApiAccountEmail(account);
+            if (!email) {
+              summary.missingEmail += 1;
+              continue;
+            }
+            seenRemoteAccounts.add(remoteKey);
+            if (!grouped.has(email)) grouped.set(email, []);
+            grouped.get(email).push(account);
+          }
+
+          for (const [email, accounts] of grouped) {
+            await withEmailJobLock(email, async () => {
+              const job = findJobByEmail(email);
+              if (!job) {
+                summary.missingTask += accounts.length;
+                return;
+              }
+              summary.matched += accounts.length;
+              if (job.autoRepairBlocked) {
+                summary.blocked += accounts.length;
+                return;
+              }
+              if (isActive(job.status) || job.autoRepairOperation) {
+                summary.busy += accounts.length;
+                return;
+              }
+              if (isAutoRepairCoolingDown(job)) {
+                summary.cooldown += accounts.length;
+                return;
+              }
+              await reloadMissingJobCredentials(job);
+              const eligibility = getAutoRepairEligibility(job);
+              if (!eligibility.eligible) {
+                summary.ineligible += accounts.length;
+                return;
+              }
+
+              const operation = createSub2ApiAutoRepairOperation(config, accounts);
+              const reloginOptions = {};
+              if (config.useProxyPoolForLogin && config.proxyPoolMode !== "none") {
+                const refreshed = await refreshSub2ApiConfigProxyPool(config, { resolveCredentials: true });
+                operation.loginProxyPoolConfig = refreshed.config;
+                const assigned = resolveStickySub2ApiProxy(refreshed.config, [accounts[0]?.proxy_id, job.sub2apiProxyId])
+                  || allocateSub2ApiProxyAssignments(refreshed.config, 1)[0];
+                if (assigned?.proxyUrl) {
+                  reloginOptions.proxyUrl = assigned.proxyUrl;
+                  reloginOptions.sub2apiProxyId = assigned.id;
+                  reloginOptions.sub2apiProxyLabel = assigned.label;
+                  reloginOptions.sub2apiProxyReused = Boolean(assigned.reused);
+                } else if (!(job.sub2apiProxyId > 0 && job.proxyUrl && refreshed.error)) {
+                  appendJobLog(
+                    job,
+                    `[monitor] 无法获取与 Sub2API 一致的登录代理 IP（${refreshed.error || "代理池为空"}），已跳过本次自动重登。\n`,
+                  );
+                  await saveJobMetadata(job);
+                  summary.ineligible += accounts.length;
+                  return;
+                }
+              }
+              await forceReloginJob(job, reloginOptions, { autoRepair: operation });
+              appendJobLog(job, `[monitor] Sub2API 号池（${config.name || config.baseUrl}）发现 ${accounts.length} 条异常记录，已自动加入重新登录并授权队列。\n`);
+              await saveJobMetadata(job);
+              summary.started += accounts.length;
+            });
+          }
+        } catch (poolError) {
+          if (activeConfigs.length === 1 || shuttingDown) throw poolError;
+          poolErrors.push(`${config.name || config.baseUrl}: ${String(poolError?.message || poolError)}`);
         }
-        const email = sub2ApiAccountEmail(account);
-        if (!email) {
-          summary.missingEmail += 1;
-          continue;
-        }
-        if (!grouped.has(email)) grouped.set(email, []);
-        grouped.get(email).push(account);
       }
 
-      for (const [email, accounts] of grouped) {
-        await withEmailJobLock(email, async () => {
-          const job = findJobByEmail(email);
-          if (!job) {
-            summary.missingTask += accounts.length;
-            return;
-          }
-          summary.matched += accounts.length;
-          if (job.autoRepairBlocked) {
-            summary.blocked += accounts.length;
-            return;
-          }
-          if (isActive(job.status) || job.autoRepairOperation) {
-            summary.busy += accounts.length;
-            return;
-          }
-          if (isAutoRepairCoolingDown(job)) {
-            summary.cooldown += accounts.length;
-            return;
-          }
-          await reloadMissingJobCredentials(job);
-          const eligibility = getAutoRepairEligibility(job);
-          if (!eligibility.eligible) {
-            summary.ineligible += accounts.length;
-            return;
-          }
-
-          const operation = createSub2ApiAutoRepairOperation(config, accounts);
-          await forceReloginJob(job, {}, { autoRepair: operation });
-          appendJobLog(job, `[monitor] Sub2API 号池发现 ${accounts.length} 条异常记录，已自动加入重新登录并授权队列。\n`);
-          await saveJobMetadata(job);
-          summary.started += accounts.length;
-        });
+      if (poolErrors.length) {
+        sub2ApiMonitorState.lastError = poolErrors.join("；").slice(0, 500);
       }
-
       sub2ApiMonitorState.lastCheckAt = new Date().toISOString();
       sub2ApiMonitorState.lastResult = summary;
       await persistSub2ApiMonitorConfiguration();
@@ -2827,44 +3474,117 @@ function finishSub2ApiAutoRepairSuccess(job) {
   return operationPromise;
 }
 
+async function findSub2ApiAccountsByEmail(config, email) {
+  const targetEmail = String(email || "").trim().toLowerCase();
+  if (!isEmail(targetEmail)) return [];
+  const matches = [];
+  const seenIds = new Set();
+  let page = 1;
+  let pages = 1;
+  do {
+    const query = new URLSearchParams({
+      page: String(page),
+      page_size: "100",
+      platform: "openai",
+      search: targetEmail,
+    });
+    const payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
+    const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+    const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+    for (const account of items) {
+      const accountId = Number(account?.id);
+      if (!Number.isSafeInteger(accountId) || accountId <= 0 || seenIds.has(accountId)) continue;
+      if (String(account.platform || "openai") !== "openai") continue;
+      if (sub2ApiAccountEmail(account) !== targetEmail) continue;
+      seenIds.add(accountId);
+      matches.push(account);
+    }
+    const reportedPages = Number(data?.pages);
+    pages = Number.isSafeInteger(reportedPages) && reportedPages > 0
+      ? reportedPages
+      : items.length >= 100 ? page + 1 : page;
+    page += 1;
+  } while (page <= pages && page <= 10);
+  return matches;
+}
+
+function configuredSub2ApiAccountFields(config) {
+  return {
+    concurrency: config.concurrency ?? SUB2API_ACCOUNT_DEFAULTS.concurrency,
+    ...(config.loadFactor !== null ? { load_factor: config.loadFactor } : {}),
+    priority: config.priority ?? SUB2API_ACCOUNT_DEFAULTS.priority,
+  };
+}
+
+async function updateRemoteSub2ApiAccounts(job, remoteAccounts, config, options = {}) {
+  const payload = await buildSub2ApiUploadPayload([job]);
+  const localAccount = payload.accounts.find((account) => sub2ApiAccountEmail(account) === job.email.toLowerCase())
+    || payload.accounts[0];
+  if (!localAccount?.credentials) throw new Error("新授权文件中没有可更新的账号凭据");
+
+  let updatedCount = 0;
+  for (const remoteAccount of remoteAccounts) {
+    const accountId = Number(remoteAccount?.id);
+    if (!Number.isSafeInteger(accountId) || accountId <= 0) continue;
+    const credentials = sanitizeLocalSub2ApiCredentials({
+      ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
+      ...localAccount.credentials,
+    });
+    if (options.applyUploadSettings && config.modelWhitelist?.length) {
+      credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
+    }
+    const extra = {
+      ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
+      ...(options.applyUploadSettings ? SUB2API_EXTRA_DEFAULTS : {}),
+      codex_fingerprint_mode: config.codexFingerprintMode,
+    };
+    // 不传 group_ids，远程账号的分组保持不变。
+    const updatePayload = {
+      ...(options.applyUploadSettings
+        ? { ...SUB2API_ACCOUNT_DEFAULTS, ...configuredSub2ApiAccountFields(config) }
+        : {}),
+      credentials,
+      extra,
+    };
+    const loginProxyId = Number(job?.sub2apiProxyId || 0);
+    if (
+      config.proxyPoolMode !== "none"
+      && loginProxyId > 0
+      && Number(remoteAccount?.proxy_id || 0) !== loginProxyId
+    ) {
+      updatePayload.proxy_id = loginProxyId;
+    }
+    await requestSub2Api(config, `/api/v1/admin/accounts/${accountId}`, {
+      method: "PUT",
+      body: JSON.stringify(updatePayload),
+    });
+    await requestSub2Api(config, `/api/v1/admin/accounts/${accountId}/clear-error`, {
+      method: "POST",
+      body: "{}",
+    });
+    await requestSub2Api(config, `/api/v1/admin/accounts/${accountId}/schedulable`, {
+      method: "POST",
+      body: JSON.stringify({ schedulable: true }),
+    });
+    updatedCount += 1;
+    options.onAccountUpdated?.(accountId);
+  }
+  return updatedCount;
+}
+
 async function performSub2ApiAutoRepairSuccess(job) {
   const operation = job.autoRepairOperation;
   if (!operation) return false;
   job.autoRepairPendingAccountIds = [...new Set(operation.accountIds)];
   job.autoRepairPendingBackend = operation.backend;
   try {
-    const payload = await buildSub2ApiUploadPayload([job]);
-    const localAccount = payload.accounts.find((account) => sub2ApiAccountEmail(account) === job.email.toLowerCase())
-      || payload.accounts[0];
-    if (!localAccount?.credentials) throw new Error("新授权文件中没有可更新的账号凭据");
-
     const pendingIds = new Set(job.autoRepairPendingAccountIds);
-    for (const remoteAccount of operation.accounts) {
-      const accountId = Number(remoteAccount.id);
-      if (!Number.isSafeInteger(accountId) || accountId <= 0) continue;
-      const credentials = {
-        ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
-        ...localAccount.credentials,
-      };
-      const extra = {
-        ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
-        codex_fingerprint_mode: operation.config.codexFingerprintMode,
-      };
-      await requestSub2Api(operation.config, `/api/v1/admin/accounts/${accountId}`, {
-        method: "PUT",
-        body: JSON.stringify({ credentials, extra }),
-      });
-      await requestSub2Api(operation.config, `/api/v1/admin/accounts/${accountId}/clear-error`, {
-        method: "POST",
-        body: "{}",
-      });
-      await requestSub2Api(operation.config, `/api/v1/admin/accounts/${accountId}/schedulable`, {
-        method: "POST",
-        body: JSON.stringify({ schedulable: true }),
-      });
-      pendingIds.delete(accountId);
-      job.autoRepairPendingAccountIds = [...pendingIds];
-    }
+    await updateRemoteSub2ApiAccounts(job, operation.accounts, operation.config, {
+      onAccountUpdated(accountId) {
+        pendingIds.delete(accountId);
+        job.autoRepairPendingAccountIds = [...pendingIds];
+      },
+    });
 
     job.autoRepairLastSuccessAt = new Date().toISOString();
     job.autoRepairLastError = null;
@@ -2887,12 +3607,672 @@ async function performSub2ApiAutoRepairSuccess(job) {
   }
 }
 
-async function finishSub2ApiAutoRepairFailure(job) {
+function applyOptionalAutoUploadOption(job, options = {}) {
+  if (!options?.autoUploadSub2Api) return;
+  const uploadConfig = resolveOptionalSub2ApiUploadConfig(options.sub2apiConfig);
+  if (uploadConfig) latestSub2ApiUploadConfig = uploadConfig;
+  job.autoUploadSub2Api = true;
+  job.autoUploadSub2ApiConfig = uploadConfig;
+  job.autoUploadStatus = "pending";
+  job.autoUploadError = null;
+}
+
+async function loadSub2ApiProxyCursors() {
+  try {
+    const saved = JSON.parse(await fs.readFile(SUB2API_PROXY_CURSOR_PATH, "utf8"));
+    if (saved?.cursors && typeof saved.cursors === "object") {
+      Object.entries(saved.cursors).forEach(([key, value]) => {
+        const num = Number(value);
+        if (typeof key === "string" && key && Number.isInteger(num) && num >= 0) {
+          sub2ApiProxyCursors.set(key, num);
+        }
+      });
+    }
+  } catch {}
+}
+
+function persistSub2ApiProxyCursors() {
+  const snapshot = Object.fromEntries(sub2ApiProxyCursors.entries());
+  proxyCursorWritePromise = proxyCursorWritePromise
+    .catch(() => {})
+    .then(async () => {
+      const payload = { version: 1, cursors: snapshot, updatedAt: new Date().toISOString() };
+      const tempPath = `${SUB2API_PROXY_CURSOR_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      await fs.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      await fs.rename(tempPath, SUB2API_PROXY_CURSOR_PATH);
+    });
+  return proxyCursorWritePromise;
+}
+
+function buildProxyUrlFromSub2ApiProxy(proxy) {
+  if (!proxy || typeof proxy !== "object") return null;
+  const host = String(proxy.host || "").trim();
+  const port = Number(proxy.port);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const rawProtocol = String(proxy.protocol || "http").trim().toLowerCase().replace(/:\/\/$/, "");
+  const protocol = rawProtocol === "socks5" ? "socks5h" : rawProtocol;
+  if (!["http", "https", "socks5", "socks5h"].includes(protocol)) return null;
+  const username = typeof proxy.username === "string" ? proxy.username : "";
+  const password = typeof proxy.password === "string" ? proxy.password : "";
+  const auth = (username || password)
+    ? `${encodeURIComponent(username)}:${encodeURIComponent(password)}@`
+    : "";
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  try {
+    return normalizeProxyUrl(`${protocol}://${auth}${formattedHost}:${port}`);
+  } catch {
+    return null;
+  }
+}
+
+function extractSub2ApiList(payload, preferredKeys = []) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data)) return payload.data;
+  const keys = [...preferredKeys, "items", "list", "records", "results", "rows"];
+  for (const key of keys) {
+    if (Array.isArray(payload?.data?.[key])) return payload.data[key];
+    if (Array.isArray(payload?.[key])) return payload[key];
+  }
+  return [];
+}
+
+function mapSub2ApiOptionGroups(rawList) {
+  return rawList
+    .filter((group) => group && Number.isSafeInteger(Number(group.id)) && Number(group.id) > 0)
+    .map((group) => ({
+      id: Number(group.id),
+      name: String(group.name || `号池 ${group.id}`),
+      status: String(group.status || "active"),
+      ...(group.platform ? { platform: String(group.platform) } : {}),
+    }));
+}
+
+function mapSub2ApiOptionProxies(rawList) {
+  return rawList
+    .filter((proxy) => proxy && Number.isSafeInteger(Number(proxy.id)) && Number(proxy.id) > 0)
+    .map((proxy) => ({
+      id: Number(proxy.id),
+      name: String(proxy.name || `代理 ${proxy.id}`),
+      protocol: String(proxy.protocol || ""),
+      host: String(proxy.host || ""),
+      port: Number(proxy.port || 0),
+      ipAddress: String(proxy.ip_address || ""),
+      status: String(proxy.status || "active"),
+    }));
+}
+
+async function fetchSub2ApiOptionsGroups(config) {
+  const candidates = [
+    "/api/v1/admin/groups/all?platform=openai",
+    "/api/v1/admin/groups?platform=openai&page=1&page_size=200",
+    "/api/v1/admin/groups/all",
+    "/api/v1/admin/groups?page=1&page_size=200",
+  ];
+  let firstError = null;
+  let anySucceeded = false;
+  for (const endpoint of candidates) {
+    try {
+      const payload = await requestSub2Api(config, endpoint);
+      anySucceeded = true;
+      const mapped = mapSub2ApiOptionGroups(extractSub2ApiList(payload, ["groups"]));
+      if (mapped.length > 0) {
+        if (!endpoint.includes("platform=openai")) {
+          const openaiOnly = mapped.filter((group) => String(group.platform || "").toLowerCase() === "openai");
+          return openaiOnly.length > 0 ? openaiOnly : mapped;
+        }
+        return mapped;
+      }
+    } catch (error) {
+      if (error?.remoteStatus === 401 || error?.remoteStatus === 403) throw error;
+      if (!firstError) firstError = error;
+    }
+  }
+  if (!anySucceeded && firstError) throw firstError;
+  return [];
+}
+
+async function fetchSub2ApiOptionsProxies(config) {
+  const candidates = [
+    "/api/v1/admin/proxies/all",
+    "/api/v1/admin/proxies?page=1&page_size=200",
+  ];
+  let firstError = null;
+  let anySucceeded = false;
+  for (const endpoint of candidates) {
+    try {
+      const payload = await requestSub2Api(config, endpoint);
+      anySucceeded = true;
+      const mapped = mapSub2ApiOptionProxies(extractSub2ApiList(payload, ["proxies"]));
+      if (mapped.length > 0) return mapped;
+    } catch (error) {
+      if (error?.remoteStatus === 401 || error?.remoteStatus === 403) throw error;
+      if (!firstError) firstError = error;
+    }
+  }
+  if (!anySucceeded && firstError) throw firstError;
+  return [];
+}
+
+async function fetchSub2ApiLiveProxies(config) {
+  const proxyPayload = await requestSub2Api(config, "/api/v1/admin/proxies/all");
+  const rawList = extractSub2ApiList(proxyPayload, ["proxies"]);
+  const valid = rawList
+    .filter((proxy) => proxy && Number.isSafeInteger(Number(proxy.id)) && Number(proxy.id) > 0)
+    .map((proxy) => {
+      const id = Number(proxy.id);
+      const host = String(proxy.host || "").trim();
+      const ipAddress = String(proxy.ip_address || "").trim();
+      const name = String(proxy.name || "").trim();
+      return {
+        id,
+        name: name || ipAddress || host || `#${id}`,
+        host,
+        ipAddress,
+        protocol: String(proxy.protocol || "http").trim().toLowerCase(),
+        port: Number(proxy.port || 0),
+        status: String(proxy.status || "active").trim().toLowerCase(),
+        proxyUrl: buildProxyUrlFromSub2ApiProxy(proxy),
+      };
+    });
+  const byId = new Map();
+  valid.forEach((entry) => byId.set(entry.id, entry));
+  sub2ApiProxyCatalog.set(config.baseUrl, byId);
+  const active = valid.filter((proxy) => !proxy.status || proxy.status === "active");
+  const chosen = active.length ? active : valid;
+  return {
+    all: valid,
+    active: chosen,
+    activeIds: [...new Set(chosen.map((proxy) => proxy.id))],
+    byId,
+  };
+}
+
+async function refreshSub2ApiConfigProxyPool(config, options = {}) {
+  if (!config) return { config: null, refreshed: false, count: 0, error: null };
+  const needsFetch = config.proxyPoolMode === "auto_all"
+    || (config.proxyPoolMode === "selected" && (options.resolveCredentials || config.useProxyPoolForLogin));
+  if (!needsFetch) {
+    return { config, refreshed: false, count: config.proxyIds?.length || 0, error: null };
+  }
+  try {
+    const live = await fetchSub2ApiLiveProxies(config);
+    const nextProxyIds = config.proxyPoolMode === "auto_all"
+      ? live.activeIds
+      : config.proxyIds;
+    const updated = {
+      ...config,
+      proxyIds: nextProxyIds,
+      proxyId: nextProxyIds[0] || 0,
+      proxyPoolRefreshedAt: new Date().toISOString(),
+      proxyPoolNeedsRefresh: false,
+    };
+    return { config: updated, refreshed: true, count: nextProxyIds.length, error: null };
+  } catch (error) {
+    const fallback = {
+      ...config,
+      proxyPoolNeedsRefresh: true,
+    };
+    return {
+      config: fallback,
+      refreshed: false,
+      count: config.proxyIds?.length || 0,
+      error: String(error?.message || error).slice(0, 240),
+    };
+  }
+}
+
+function resolveStickySub2ApiProxy(config, preferredProxyIds = []) {
+  if (!config || config.proxyPoolMode === "none") return null;
+  const catalog = sub2ApiProxyCatalog.get(config.baseUrl);
+  if (!catalog) return null;
+  const allowedPoolSet = new Set(sub2ApiProxyPoolIds(config));
+  const pausedIds = pausedSub2ApiProxyIds(config);
+  for (const rawId of preferredProxyIds) {
+    const id = Number(rawId || 0);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const entry = catalog.get(id);
+    if (!entry?.proxyUrl) continue;
+    if (entry.status && entry.status !== "active") continue;
+    if (allowedPoolSet.size > 0 && !allowedPoolSet.has(id)) continue;
+    if (pausedIds.has(id)) continue;
+    return {
+      id: entry.id,
+      proxyUrl: entry.proxyUrl,
+      label: entry.name || entry.ipAddress || entry.host || `#${entry.id}`,
+      reused: true,
+    };
+  }
+  return null;
+}
+
+async function listSub2ApiRemoteProxyIdsByEmail(config) {
+  const result = new Map();
+  if (!config?.baseUrl || !config?.adminApiKey) return result;
+  let page = 1;
+  let pages = 1;
+  try {
+    do {
+      const query = new URLSearchParams({
+        page: String(page),
+        page_size: "100",
+        platform: "openai",
+      });
+      const payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
+      const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+      const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+      for (const account of items) {
+        const proxyId = Number(account?.proxy_id || 0);
+        if (!Number.isSafeInteger(proxyId) || proxyId <= 0) continue;
+        const email = sub2ApiAccountEmail(account);
+        if (email && !result.has(email)) result.set(email, proxyId);
+      }
+      const reportedPages = Number(data?.pages);
+      pages = Number.isSafeInteger(reportedPages) && reportedPages > 0
+        ? reportedPages
+        : items.length >= 100 ? page + 1 : page;
+      page += 1;
+    } while (page <= pages && page <= 10);
+  } catch {
+    // Best-effort lookup; fall back to local job metadata or pool allocation.
+  }
+  return result;
+}
+
+function assertValidLoginProxyAssignments(jobsList, assignments, poolRefresh) {
+  for (let i = 0; i < jobsList.length; i += 1) {
+    const assigned = assignments[i];
+    if (assigned?.proxyUrl) continue;
+    const existingJob = jobsList[i];
+    if (existingJob?.sub2apiProxyId > 0 && existingJob?.proxyUrl && poolRefresh?.error) continue;
+    const detail = poolRefresh?.error
+      ? `拉取 Sub2API 代理池失败（${poolRefresh.error}）`
+      : "Sub2API 代理池当前没有可用的代理节点";
+    throw httpError(502, `${detail}；已阻止直连登录，以确保登录 IP 与 Sub2API 绑定 IP 一致`);
+  }
+}
+
+function resolveLoginProxyAssignmentsForJobs(config, targetJobs = [], remoteProxyByEmail = null) {
+  return targetJobs.map((job) => {
+    const emailKey = String(job?.email || "").trim().toLowerCase();
+    const remoteProxyId = emailKey && remoteProxyByEmail ? remoteProxyByEmail.get(emailKey) : 0;
+    const sticky = resolveStickySub2ApiProxy(config, [remoteProxyId, job?.sub2apiProxyId]);
+    if (sticky) return sticky;
+    const fresh = allocateSub2ApiProxyAssignments(config, 1)[0];
+    return fresh ? { ...fresh, reused: false } : { id: 0, proxyUrl: null, label: null, reused: false };
+  });
+}
+
+function allocateSub2ApiProxyAssignments(config, count, skipIds) {
+  const ids = allocateSub2ApiProxyIds(config, count, skipIds);
+  const catalog = sub2ApiProxyCatalog.get(config?.baseUrl);
+  return ids.map((id) => {
+    if (!id) return { id: 0, proxyUrl: null, label: null };
+    const entry = catalog?.get(id);
+    return {
+      id,
+      proxyUrl: entry?.proxyUrl || null,
+      label: entry?.name || entry?.ipAddress || entry?.host || `#${id}`,
+    };
+  });
+}
+
+function applyAssignedLoginProxyToOptions(options, assigned, job = null) {
+  if (assigned?.proxyUrl) {
+    return {
+      ...options,
+      proxyUrl: assigned.proxyUrl,
+      sub2apiProxyId: assigned.id,
+      sub2apiProxyLabel: assigned.label,
+      sub2apiProxyReused: Boolean(assigned.reused),
+    };
+  }
+  if (
+    options?.sub2apiConfig?.useProxyPoolForLogin
+    && options?.sub2apiConfig?.proxyPoolMode !== "none"
+    && !options.proxyUrl
+    && job?.sub2apiProxyId > 0
+    && job?.proxyUrl
+  ) {
+    const { proxyUrl: _ignoreEmpty, ...rest } = options;
+    return rest;
+  }
+  return options;
+}
+
+async function prepareBatchAutoUploadOptions(body = {}, targetJobs = []) {
+  const jobsList = Array.isArray(targetJobs)
+    ? targetJobs
+    : Array.from({ length: Math.max(0, Number(targetJobs) || 0) }, () => null);
+  const rawConfig = resolveOptionalSub2ApiUploadConfig(body?.sub2apiConfig);
+  const shouldUsePoolForLogin = Boolean(rawConfig?.useProxyPoolForLogin && rawConfig.proxyPoolMode !== "none" && jobsList.length > 0);
+  if (!body?.autoUploadSub2Api && !shouldUsePoolForLogin) {
+    return {
+      effectiveOptions: body,
+      poolRefresh: { config: null, refreshed: false, count: 0, error: null },
+      loginAssignments: [],
+    };
+  }
+  if (!rawConfig) {
+    return {
+      effectiveOptions: body,
+      poolRefresh: { config: null, refreshed: false, count: 0, error: null },
+      loginAssignments: [],
+    };
+  }
+  const poolRefresh = await refreshSub2ApiConfigProxyPool(rawConfig, { resolveCredentials: shouldUsePoolForLogin });
+  if (poolRefresh.config) latestSub2ApiUploadConfig = poolRefresh.config;
+  const remoteProxyMap = shouldUsePoolForLogin && poolRefresh.config
+    ? await listSub2ApiRemoteProxyIdsByEmail(poolRefresh.config)
+    : null;
+  const loginAssignments = shouldUsePoolForLogin && poolRefresh.config
+    ? resolveLoginProxyAssignmentsForJobs(poolRefresh.config, jobsList, remoteProxyMap)
+    : [];
+  if (shouldUsePoolForLogin) {
+    assertValidLoginProxyAssignments(jobsList, loginAssignments, poolRefresh);
+  }
+  return {
+    effectiveOptions: { ...body, sub2apiConfig: poolRefresh.config },
+    poolRefresh,
+    loginAssignments,
+  };
+}
+
+function sub2ApiProxyPoolIds(config) {
+  if (!config || config.proxyPoolMode === "none") return [];
+  if (Array.isArray(config.proxyIds) && config.proxyIds.length) return config.proxyIds;
+  return config.proxyId ? [config.proxyId] : [];
+}
+
+function loginProxyPoolConfig(job) {
+  return job.autoRepairOperation?.loginProxyPoolConfig
+    || job.autoUploadSub2ApiConfig
+    || latestSub2ApiUploadConfig
+    || sub2ApiMonitorConfig;
+}
+
+function pauseSub2ApiProxy(config, proxyId) {
+  sub2ApiProxyPausedUntil.set(`${config.baseUrl}|${proxyId}`, Date.now() + PROXY_POOL_PAUSE_MS);
+}
+
+function sub2ApiProxyPauseDeadline(config, proxyId) {
+  const key = `${config.baseUrl}|${proxyId}`;
+  const deadline = sub2ApiProxyPausedUntil.get(key) || 0;
+  if (deadline > Date.now()) return deadline;
+  sub2ApiProxyPausedUntil.delete(key);
+  return 0;
+}
+
+// 分配时需要跳过的代理。整个代理池都被暂停时返回空集合，仍按原顺序使用，避免无代理可分配。
+function pausedSub2ApiProxyIds(config) {
+  const pool = sub2ApiProxyPoolIds(config);
+  const paused = pool.filter((id) => sub2ApiProxyPauseDeadline(config, id) > 0);
+  return new Set(paused.length < pool.length ? paused : []);
+}
+
+function formatProxyPauseDuration() {
+  return PROXY_POOL_PAUSE_MS >= 60_000
+    ? `${Math.round(PROXY_POOL_PAUSE_MS / 60_000)} 分钟`
+    : `${Math.ceil(PROXY_POOL_PAUSE_MS / 1_000)} 秒`;
+}
+
+// 优先选未暂停的代理；都在暂停时选最早失败的。本任务检测失败过的代理不会再选。
+function pickSub2ApiFailoverProxy(config, job) {
+  const catalog = sub2ApiProxyCatalog.get(config.baseUrl);
+  const pool = sub2ApiProxyPoolIds(config);
+  const candidates = pool.filter((id) => {
+    const entry = catalog?.get(id);
+    return entry?.proxyUrl
+      && (!entry.status || entry.status === "active")
+      && id !== job.sub2apiProxyId
+      && !job.proxyCheckFailedIds.has(id);
+  });
+  if (!candidates.length) return null;
+  const ready = candidates.filter((id) => !sub2ApiProxyPauseDeadline(config, id));
+  const usable = ready.length
+    ? ready
+    : [candidates.reduce((first, id) => (
+        sub2ApiProxyPauseDeadline(config, id) < sub2ApiProxyPauseDeadline(config, first) ? id : first
+      ))];
+  return allocateSub2ApiProxyAssignments(config, 1, new Set(pool.filter((id) => !usable.includes(id))))[0];
+}
+
+// 排队期间分配到的代理可能已被其他任务测出故障，启动前换掉，避免再白等一次检测。
+function replacePausedLoginProxy(job) {
+  if (!(job.sub2apiProxyId > 0) || proxySupportsSessionRotation(job.proxyUrl)) return;
+  const config = loginProxyPoolConfig(job);
+  if (!config?.useProxyPoolForLogin || !pausedSub2ApiProxyIds(config).has(job.sub2apiProxyId)) return;
+  const next = pickSub2ApiFailoverProxy(config, job);
+  if (!next || sub2ApiProxyPauseDeadline(config, next.id)) return;
+  appendJobLog(
+    job,
+    `[proxy-pool] 原分配代理 ${job.sub2apiProxyLabel || ""} (#${job.sub2apiProxyId}) 近期检测失败，暂停使用中；启动前已换为 ${next.label} (#${next.id})。\n`,
+  );
+  job.proxyUrl = next.proxyUrl;
+  job.sub2apiProxyId = next.id;
+  job.sub2apiProxyLabel = next.label;
+  void saveJobMetadata(job).catch(() => {});
+  void saveStoredLoginCredentials(job.email, job).catch(() => {});
+}
+
+function allocateSub2ApiProxyIds(config, count, skipIds = pausedSub2ApiProxyIds(config)) {
+  const pool = sub2ApiProxyPoolIds(config);
+  if (!pool.length || count <= 0) return Array(Math.max(0, count)).fill(0);
+  if (pool.length === 1) return Array(count).fill(pool[0]);
+  const poolKey = `${config.baseUrl}|${pool.join(",")}`;
+  const startIndex = sub2ApiProxyCursors.get(poolKey) || 0;
+  const assigned = [];
+  let index = startIndex;
+  while (assigned.length < count) {
+    const id = pool[index % pool.length];
+    index += 1;
+    if (!skipIds.has(id)) assigned.push(id);
+  }
+  sub2ApiProxyCursors.set(poolKey, index % pool.length);
+  void persistSub2ApiProxyCursors().catch(() => {});
+  return assigned;
+}
+
+function sanitizeLocalSub2ApiCredentials(rawCredentials) {
+  const credentials = rawCredentials && typeof rawCredentials === "object" ? { ...rawCredentials } : {};
+  delete credentials.organization_id;
+  if (!credentials.auth_mode) credentials.auth_mode = "oauth";
+  return credentials;
+}
+
+async function uploadJobsToSub2Api(downloadable, config) {
+  const payload = await buildSub2ApiUploadPayload(downloadable);
+  const idempotencyKey = `tosub2-upload-${crypto.randomUUID()}`;
+  const configuredPool = Array.isArray(config?.proxyIds) && config.proxyIds.length
+    ? config.proxyIds
+    : (config?.proxyId ? [config.proxyId] : []);
+  const configuredPoolSet = new Set(configuredPool);
+  const jobByEmail = new Map(downloadable.map((job) => [job.email.toLowerCase(), job]));
+  const assignedProxyIds = payload.accounts.map((account, index) => {
+    if (config?.proxyPoolMode === "none") return 0;
+    const job = downloadable[index] || jobByEmail.get(sub2ApiAccountEmail(account));
+    const loginProxyId = Number(job?.sub2apiProxyId || 0);
+    if (loginProxyId > 0 && (configuredPoolSet.size === 0 || configuredPoolSet.has(loginProxyId))) {
+      return loginProxyId;
+    }
+    return allocateSub2ApiProxyIds(config, 1)[0] || 0;
+  });
+  const accounts = payload.accounts.map((account, index) => {
+    const { proxy_key: _proxyKey, ...accountData } = account;
+    const credentials = sanitizeLocalSub2ApiCredentials(account.credentials);
+    const extra = {
+      ...withSub2ApiExtraDefaults(account.extra),
+      codex_fingerprint_mode: config.codexFingerprintMode,
+    };
+    if (config.modelWhitelist.length) {
+      credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
+    }
+    const assignedProxyId = assignedProxyIds[index] || 0;
+    return {
+      ...SUB2API_ACCOUNT_DEFAULTS,
+      ...accountData,
+      credentials,
+      extra,
+      status: "active",
+      schedulable: true,
+      group_ids: config.groupIds.length ? config.groupIds : (account.group_ids || []),
+      ...(assignedProxyId ? { proxy_id: assignedProxyId } : {}),
+      ...configuredSub2ApiAccountFields(config),
+    };
+  });
+  const response = await requestSub2Api(config, "/api/v1/admin/accounts/batch", {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify({ accounts }),
+  });
+  return response && typeof response === "object"
+    ? { ...response, _assignedProxyIds: assignedProxyIds }
+    : response;
+}
+
+function resolveOptionalSub2ApiUploadConfig(rawConfig) {
+  if (!rawConfig || typeof rawConfig !== "object") return null;
+  if (!String(rawConfig.baseUrl || "").trim() || !String(rawConfig.adminApiKey || "").trim()) return null;
+  return normalizeSub2ApiConfig(rawConfig);
+}
+
+function decodeJwtPayloadSafe(token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function extractAccountPlanType(account) {
+  const credentials = account?.credentials || {};
+  const direct = String(credentials.plan_type || "").trim().toLowerCase();
+  if (direct) return direct;
+  const idAuth = decodeJwtPayloadSafe(credentials.id_token)?.["https://api.openai.com/auth"];
+  const fromId = String(idAuth?.chatgpt_plan_type || "").trim().toLowerCase();
+  if (fromId) return fromId;
+  const accessAuth = decodeJwtPayloadSafe(credentials.access_token)?.["https://api.openai.com/auth"];
+  return String(accessAuth?.chatgpt_plan_type || "").trim().toLowerCase();
+}
+
+async function readExportedAccountPlanType(outputPath) {
+  try {
+    const data = JSON.parse(await fs.readFile(outputPath, "utf8"));
+    return extractAccountPlanType(data?.accounts?.[0]);
+  } catch {
+    return "";
+  }
+}
+
+function isFreePlanType(planType) {
+  return String(planType || "").trim().toLowerCase() === "free";
+}
+
+function isFreePlanReloginWindowExpired(job, nowMs = Date.now()) {
+  const reference = job?.firstLoginAt || job?.completedAt || null;
+  if (!reference) return false;
+  const referenceMs = Date.parse(reference);
+  if (!Number.isFinite(referenceMs)) return false;
+  return nowMs - referenceMs > FREE_PLAN_RELOGIN_WINDOW_MS;
+}
+
+async function finishSub2ApiAutoUpload(job) {
+  if (!job.autoUploadSub2Api || !job.resultSaved || job.autoRepairOperation) return false;
+  const planType = await readExportedAccountPlanType(job.outputPath);
+  if (planType) job.planType = planType;
+  if (isFreePlanType(planType)) {
+    job.autoUploadSub2Api = false;
+    job.autoUploadSub2ApiConfig = null;
+    job.autoUploadStatus = "skipped";
+    job.autoUploadError = "账号为 free，已阻止直接上传 Sub2API";
+    appendJobLog(job, "[auto-upload] 账号类型为 free，已阻止直接上传 Sub2API。\n");
+    touch(job);
+    await saveJobMetadata(job);
+    return false;
+  }
+  let config = job.autoUploadSub2ApiConfig || latestSub2ApiUploadConfig || sub2ApiMonitorConfig;
+  job.autoUploadSub2Api = false;
+  job.autoUploadSub2ApiConfig = null;
+  if (!config?.baseUrl || !config?.adminApiKey) {
+    job.autoUploadStatus = "skipped";
+    job.autoUploadError = null;
+    appendJobLog(job, "[auto-upload] 未配置 Sub2API，已跳过自动上传。\n");
+    touch(job);
+    await saveJobMetadata(job);
+    return false;
+  }
+  if (config.proxyPoolMode === "auto_all" && (config.proxyPoolNeedsRefresh || !config.proxyPoolRefreshedAt)) {
+    const refreshed = await refreshSub2ApiConfigProxyPool(config);
+    config = refreshed.config;
+    if (refreshed.refreshed) {
+      latestSub2ApiUploadConfig = config;
+      appendJobLog(job, `[auto-upload] 已实时获取 Sub2API 最新代理池（共 ${refreshed.count} 个可用代理）。\n`);
+    } else if (refreshed.error) {
+      appendJobLog(job, `[auto-upload] 实时获取代理池失败（${refreshed.error}），继续使用当前缓存配置。\n`);
+    }
+  }
+
+  job.autoUploadStatus = "uploading";
+  job.autoUploadError = null;
+  job.prompt = "授权完成，正在自动上传到 Sub2API";
+  touch(job);
+  try {
+    const existingRemoteAccounts = await findSub2ApiAccountsByEmail(config, job.email).catch(() => []);
+    if (existingRemoteAccounts.length > 0) {
+      const updatedCount = await updateRemoteSub2ApiAccounts(job, existingRemoteAccounts, config, {
+        applyUploadSettings: true,
+      });
+      job.autoUploadStatus = "uploaded";
+      job.autoUploadError = null;
+      job.autoUploadedAt = new Date().toISOString();
+      job.prompt = "授权完成，已自动更新到 Sub2API";
+      appendJobLog(
+        job,
+        `[auto-upload] 已自动覆盖更新 Sub2API 中的 ${updatedCount} 条已有账号记录并套用上传默认配置（保留原有分组与用量）。\n`,
+      );
+      touch(job);
+      await saveJobMetadata(job);
+      return true;
+    }
+
+    const result = await uploadJobsToSub2Api([job], config);
+    const created = Number(result?.account_created ?? result?.success ?? 1);
+    const failed = Number(result?.account_failed ?? result?.failed ?? 0);
+    if (failed > 0 && created === 0) {
+      const detail = result?.results?.[0]?.error || result?.error || "Sub2API 返回上传失败";
+      throw new Error(String(detail));
+    }
+    job.autoUploadStatus = "uploaded";
+    job.autoUploadError = null;
+    job.autoUploadedAt = new Date().toISOString();
+    job.prompt = "授权完成，已自动上传到 Sub2API";
+    const assignedProxyId = result?._assignedProxyIds?.[0] || 0;
+    appendJobLog(
+      job,
+      `[auto-upload] 已自动上传到 Sub2API（${config.baseUrl}，号池：${config.groupIds.length ? config.groupIds.join(",") : "默认"}${assignedProxyId ? `，代理：#${assignedProxyId}` : ""}）。\n`,
+    );
+    touch(job);
+    await saveJobMetadata(job);
+    return true;
+  } catch (error) {
+    job.autoUploadStatus = "failed";
+    job.autoUploadError = String(error?.message || error).slice(0, 500);
+    job.prompt = "授权完成，自动上传 Sub2API 失败（可手动上传）";
+    appendJobLog(job, `[auto-upload] 自动上传 Sub2API 失败：${job.autoUploadError}\n`);
+    touch(job);
+    await saveJobMetadata(job);
+    return false;
+  }
+}
+
+async function finishSub2ApiAutoRepairFailure(job, reason = null) {
   if (!job.autoRepairOperation) return;
   const operation = job.autoRepairOperation;
   job.autoRepairOperation = null;
   job.autoRepairLastAttemptAt = new Date().toISOString();
-  job.autoRepairLastError = job.autoRepairBlockedReason || job.lastError || "自动重新登录并授权未完成";
+  job.autoRepairLastError = reason || job.autoRepairBlockedReason || job.lastError || "自动重新登录并授权未完成";
   appendJobLog(job, job.autoRepairBlocked
     ? "[monitor] 自动授权确认账号已永久不可用，已停止后续巡检。\n"
     : `[monitor] 本次自动授权未完成，${Math.max(1, Math.round(SUB2API_AUTO_REPAIR_COOLDOWN_MS / 60_000))} 分钟内不会重复启动。\n`);
@@ -2974,6 +4354,7 @@ function publicJob(job) {
     lastError: job.lastError,
     canDownload: Boolean(job.resultSaved),
     loginMode: job.loginMode || (job.mailApiUrl ? "email_otp" : "manual"),
+    hasPassword: Boolean(job.password || job.hasPasswordCredential),
     hasTotpKey: Boolean(job.totpSecret || job.hasTotpCredential),
     autoEmailOtp: Boolean(job.mailApiUrl),
     mailStatus: job.mailStatus,
@@ -2999,6 +4380,8 @@ function publicJob(job) {
     canAddPassword: canAddPassword(job),
     restartRequired: job.restartRequired,
     proxyConfigured: Boolean(job.proxyUrl),
+    sub2apiProxyId: Number(job.sub2apiProxyId || 0) || 0,
+    sub2apiProxyLabel: job.sub2apiProxyLabel || null,
     autoRepairEligible: autoRepair.eligible,
     autoRepairEligibilityReason: autoRepair.reason,
     autoRepairBlocked: Boolean(job.autoRepairBlocked),
@@ -3006,6 +4389,14 @@ function publicJob(job) {
     autoRepairLastAttemptAt: job.autoRepairLastAttemptAt || null,
     autoRepairLastSuccessAt: job.autoRepairLastSuccessAt || null,
     autoRepairLastError: job.autoRepairLastError || null,
+    autoUploadSub2Api: Boolean(job.autoUploadSub2Api),
+    autoUploadStatus: job.autoUploadStatus || "idle",
+    autoUploadError: job.autoUploadError || null,
+    autoUploadedAt: job.autoUploadedAt || null,
+    planType: job.planType || null,
+    firstLoginAt: job.firstLoginAt || null,
+    freePlanReloginCount: Number(job.freePlanReloginCount || 0),
+    freePlanReloginWindowExpired: isFreePlanReloginWindowExpired(job),
     attempt: job.attempt,
     queuePosition: job.status === "queued" ? getQueuePosition(job) : 0,
   };
@@ -3263,6 +4654,7 @@ async function syncCompletedOutputs(force = false) {
       return;
     }
     await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async (entry) => {
+      if (entry.name === MFA_WORKSPACE_DIRNAME) return;
       if (jobs.has(entry.name)) return;
       const outputDir = path.join(OUTPUT_ROOT, entry.name);
       const outputPath = path.join(outputDir, "sub2api-import-oauth.json");
@@ -3339,6 +4731,7 @@ async function syncCompletedOutputs(force = false) {
           ...restoredTotpSetupState(metadata, storedCredentials),
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
+          firstLoginAt: metadata.first_login_at || metadata.completed_at || metadata.created_at || completedAt,
           totpSetupError: restoredOperation.totpSetupError,
           passwordAddError: restoredOperation.passwordAddError,
           passwordAddedAt: metadata.password_added_at || passwordRecovery.addedAt || null,
@@ -3783,6 +5176,7 @@ function restoredProxyRiskState(metadata = {}) {
       : 0,
     proxyRiskRestarting: false,
     proxySessionAttemptIds: new Set(),
+    proxyCheckFailedIds: new Set(),
     proxyAttemptParserTail: "",
   };
 }
@@ -3813,6 +5207,18 @@ function restoredAutoRepairState(metadata = {}) {
     autoRepairPendingAccountIds: [...new Set(pendingIds)],
     autoRepairPendingBackend: metadata.auto_repair_pending_backend || null,
     autoRepairOperation: null,
+    autoUploadSub2Api: false,
+    autoUploadSub2ApiConfig: null,
+    autoUploadStatus: metadata.auto_upload_status || "idle",
+    autoUploadError: metadata.auto_upload_error || null,
+    autoUploadedAt: metadata.auto_uploaded_at || null,
+    planType: metadata.plan_type || null,
+    sub2apiProxyId: Number(metadata.sub2api_proxy_id || 0) || 0,
+    sub2apiProxyLabel: metadata.sub2api_proxy_label || null,
+    firstLoginAt: metadata.first_login_at || metadata.completed_at || null,
+    freePlanReloginCount: Number.isSafeInteger(Number(metadata.free_plan_relogin_count))
+      ? Math.max(0, Number(metadata.free_plan_relogin_count))
+      : 0,
   };
 }
 
@@ -4364,6 +5770,14 @@ async function saveJobMetadata(job) {
         auto_repair_last_error: job.autoRepairLastError || null,
         auto_repair_pending_account_ids: job.autoRepairPendingAccountIds || [],
         auto_repair_pending_backend: job.autoRepairPendingBackend || null,
+        auto_upload_status: job.autoUploadStatus || "idle",
+        auto_upload_error: job.autoUploadError || null,
+        auto_uploaded_at: job.autoUploadedAt || null,
+        plan_type: job.planType || null,
+        sub2api_proxy_id: Number(job.sub2apiProxyId || 0) || 0,
+        sub2api_proxy_label: job.sub2apiProxyLabel || null,
+        first_login_at: job.firstLoginAt || null,
+        free_plan_relogin_count: Number(job.freePlanReloginCount || 0),
         updated_at: new Date().toISOString(),
       };
       const tempPath = `${metadataPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
@@ -4633,6 +6047,8 @@ async function shutdown() {
     await Promise.allSettled([
       ...childWaits,
       ...[...jobs.values()].map((job) => job.metadataWritePromise).filter(Boolean),
+      proxyCursorWritePromise,
+      mfaWorkspace.shutdown(),
     ]);
     await vite.close();
     await closeHttpServer(server);
