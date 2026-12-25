@@ -545,6 +545,8 @@ function App() {
     if (!silent) pushToast(`已切换 Sub2API 池子：${target.name}`, "info");
   }
 
+  const defaultModelWhitelist = (features.sub2apiDefaultModels || []).join("\n");
+
   function updateSub2ApiDraft(updater) {
     setSub2apiProfilesDraft((current) => {
       const targetId = current.some((item) => item.id === sub2apiDraftProfileId)
@@ -559,6 +561,7 @@ function App() {
 
   function addSub2ApiProfileDraft() {
     const nextProfile = normalizeSub2ApiProfile({
+      modelWhitelist: defaultModelWhitelist,
       id: createSub2ApiProfileId(),
       name: nextSub2ApiProfileName(sub2apiProfilesDraft),
     });
@@ -607,6 +610,7 @@ function App() {
       : null;
     const drafts = sub2apiProfiles.map((profile) => ({
       ...profile,
+      modelWhitelist: profile.modelWhitelist || defaultModelWhitelist,
       monitorEnabled: monitoredIds
         ? monitoredIds.has(profile.id)
         : (profile.id === activeSub2ApiProfile?.id ? Boolean(sub2apiMonitorStatus.enabled) : Boolean(profile.monitorEnabled)),
@@ -730,6 +734,8 @@ function App() {
         name,
         baseUrl: baseUrl.replace(/\/+$/, ""),
         adminApiKey,
+        // 与默认列表相同时存为空值，以后默认列表更新会自动跟随。
+        modelWhitelist: String(raw.modelWhitelist || "").trim() === defaultModelWhitelist ? "" : raw.modelWhitelist,
       }, i));
     }
     const nextActiveProfile = normalizedProfiles.find((item) => item.id === sub2apiSettingsDraft?.id)
@@ -2195,7 +2201,7 @@ function App() {
                   className="sub2api-model-textarea"
                   value={sub2apiSettingsDraft.modelWhitelist}
                   onChange={(event) => updateSub2ApiDraft((current) => ({ ...current, modelWhitelist: event.target.value }))}
-                  placeholder={"每行一个模型，也支持逗号分隔，例如：\ngpt-5\ngpt-5-mini\ngpt-4.1"}
+                  placeholder={"每行一个模型，也支持逗号分隔\n留空使用默认模型列表\n填写 * 表示不限制模型"}
                   rows="5"
                   spellCheck="false"
                 />

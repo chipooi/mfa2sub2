@@ -18,6 +18,7 @@ import {
 import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers.mjs";
 import {
   SUB2API_ACCOUNT_DEFAULTS,
+  SUB2API_DEFAULT_MODELS,
   SUB2API_EXTRA_DEFAULTS,
   withSub2ApiExtraDefaults,
 } from "./sub2api-defaults.mjs";
@@ -251,6 +252,7 @@ async function handleApi(req, res, requestUrl) {
         uniqueEmail: true,
         smsProviders: publicSmsProviderDefinitions(),
         queue: true,
+        sub2apiDefaultModels: SUB2API_DEFAULT_MODELS,
         sourceExport: true,
         cancelAll: true,
         sub2apiUpload: true,
@@ -2952,6 +2954,7 @@ function parseOptionalSub2ApiInteger(value, label, min, max) {
   return parsed;
 }
 
+// 留空时使用默认白名单；填写 * 表示不限制模型。
 function parseSub2ApiModelWhitelist(value) {
   const models = String(value || "")
     .split(/[\r\n,]+/)
@@ -2959,7 +2962,13 @@ function parseSub2ApiModelWhitelist(value) {
     .filter(Boolean);
   if (models.length > 200) throw httpError(400, "支持模型最多填写 200 个");
   if (models.some((model) => model.length > 200 || /[\r\n]/.test(model))) throw httpError(400, "支持模型名称格式不正确");
-  return [...new Set(models)];
+  if (models.includes("*")) return ["*"];
+  return models.length ? [...new Set(models)] : [...SUB2API_DEFAULT_MODELS];
+}
+
+function applySub2ApiModelWhitelist(credentials, config) {
+  if (config.modelWhitelist.includes("*")) return;
+  credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
 }
 
 function requestSub2Api(config, endpoint, options = {}) {
@@ -3530,9 +3539,7 @@ async function updateRemoteSub2ApiAccounts(job, remoteAccounts, config, options 
       ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
       ...localAccount.credentials,
     });
-    if (options.applyUploadSettings && config.modelWhitelist?.length) {
-      credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
-    }
+    if (options.applyUploadSettings) applySub2ApiModelWhitelist(credentials, config);
     const extra = {
       ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
       ...(options.applyUploadSettings ? SUB2API_EXTRA_DEFAULTS : {}),
@@ -4103,9 +4110,7 @@ async function uploadJobsToSub2Api(downloadable, config) {
       ...withSub2ApiExtraDefaults(account.extra),
       codex_fingerprint_mode: config.codexFingerprintMode,
     };
-    if (config.modelWhitelist.length) {
-      credentials.model_mapping = Object.fromEntries(config.modelWhitelist.map((model) => [model, model]));
-    }
+    applySub2ApiModelWhitelist(credentials, config);
     const assignedProxyId = assignedProxyIds[index] || 0;
     return {
       ...SUB2API_ACCOUNT_DEFAULTS,

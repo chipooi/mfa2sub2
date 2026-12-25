@@ -7,6 +7,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { SUB2API_DEFAULT_MODELS } from "../src/sub2api-defaults.mjs";
+
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-console-"));
 const port = await findAvailablePort();
@@ -22,6 +24,7 @@ let mockSub2ApiProxies = [
 let mockSub2ApiFailProxies = false;
 let mockSub2ApiPaginatedGroupsOnly = false;
 const updatedRemoteAccounts = new Map();
+const defaultModelMapping = Object.fromEntries(SUB2API_DEFAULT_MODELS.map((model) => [model, model]));
 const clearedRemoteAccountIds = new Set();
 const scheduledRemoteAccounts = new Map();
 const clearRemoteCounts = new Map();
@@ -802,10 +805,23 @@ try {
   assert.equal(uploadedAccounts[0].auto_pause_on_expired, true);
   assert.equal(Object.hasOwn(uploadedAccounts[0], "load_factor"), false, "负载因子留空时不应写入");
   assert.equal(uploadedAccounts[0].extra.openai_request_timezone, "America/Los_Angeles");
+  assert.equal(SUB2API_DEFAULT_MODELS.length, 22);
+  assert.deepEqual(uploadedAccounts[0].credentials.model_mapping, defaultModelMapping, "模型白名单留空时应使用默认列表");
   assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "privacy_mode"), false, "privacy_mode 是后端执行结果，不应由上传方预设");
   assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "openai_oauth_responses_websockets_v2_mode"), false, "不应硬编码关闭 websockets_v2");
   assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "openai_oauth_responses_websockets_v2_enabled"), false);
   assert.equal(uploadedAccounts[0].extra.openai_long_context_billing_enabled, false);
+
+  const unrestrictedModelsUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      ids: [profileJob.id],
+      config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", modelWhitelist: "*" },
+    }),
+  });
+  assert.equal(unrestrictedModelsUploadResponse.status, 200, await unrestrictedModelsUploadResponse.text());
+  assert.equal(Object.hasOwn(uploadedAccounts[0].credentials, "model_mapping"), false, "填写 * 时不应限制模型");
 
   const disabledFingerprintUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
     method: "POST",
@@ -914,6 +930,7 @@ try {
   assert.equal(autoUpdatedRemote.extra.privacy_mode, "training_off", "覆盖更新应保留后端写回的隐私状态");
   assert.equal(Object.hasOwn(autoUpdatedRemote, "group_ids"), false, "覆盖更新不应改动远程分组");
   assert.equal(autoUpdatedRemote.concurrency, 30, "自动上传应给已有账号套用默认并发数");
+  assert.deepEqual(autoUpdatedRemote.credentials.model_mapping, defaultModelMapping, "自动上传应给已有账号套用默认模型白名单");
   assert.equal(autoUpdatedRemote.priority, 1);
   assert.equal(autoUpdatedRemote.rate_multiplier, 1);
   assert.equal(autoUpdatedRemote.group_rate_multiplier, 1);
