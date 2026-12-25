@@ -3525,6 +3525,15 @@ function configuredSub2ApiAccountFields(config) {
   };
 }
 
+// 更新已有账号时不带并发数，后端会保留账号当前的值。
+function existingSub2ApiAccountFields(config) {
+  const { concurrency: _concurrency, ...fields } = {
+    ...SUB2API_ACCOUNT_DEFAULTS,
+    ...configuredSub2ApiAccountFields(config),
+  };
+  return fields;
+}
+
 async function updateRemoteSub2ApiAccounts(job, remoteAccounts, config, options = {}) {
   const payload = await buildSub2ApiUploadPayload([job]);
   const localAccount = payload.accounts.find((account) => sub2ApiAccountEmail(account) === job.email.toLowerCase())
@@ -3547,9 +3556,7 @@ async function updateRemoteSub2ApiAccounts(job, remoteAccounts, config, options 
     };
     // 不传 group_ids，远程账号的分组保持不变。
     const updatePayload = {
-      ...(options.applyUploadSettings
-        ? { ...SUB2API_ACCOUNT_DEFAULTS, ...configuredSub2ApiAccountFields(config) }
-        : {}),
+      ...(options.applyUploadSettings ? existingSub2ApiAccountFields(config) : {}),
       credentials,
       extra,
     };
@@ -4235,7 +4242,7 @@ async function finishSub2ApiAutoUpload(job) {
       job.prompt = "授权完成，已自动更新到 Sub2API";
       appendJobLog(
         job,
-        `[auto-upload] 已自动覆盖更新 Sub2API 中的 ${updatedCount} 条已有账号记录并套用上传默认配置（保留原有分组与用量）。\n`,
+        `[auto-upload] 已自动覆盖更新 Sub2API 中的 ${updatedCount} 条已有账号记录并套用上传默认配置（保留原有分组、并发数与用量）。\n`,
       );
       touch(job);
       await saveJobMetadata(job);

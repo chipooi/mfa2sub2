@@ -2168,7 +2168,7 @@ function App() {
                   step="1"
                   value={sub2apiSettingsDraft.concurrency}
                   onChange={(event) => updateSub2ApiDraft((current) => ({ ...current, concurrency: event.target.value }))}
-                  placeholder="留空默认 30"
+                  placeholder="留空默认 30，仅用于新账号"
                 />
               </label>
               <label className="settings-field">

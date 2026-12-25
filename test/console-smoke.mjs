@@ -914,6 +914,7 @@ try {
         baseUrl: sub2apiUrl,
         adminApiKey: "test-admin-key",
         groupIds: ["7"],
+        concurrency: "50",
         codexFingerprintMode: "session",
       },
     }),
@@ -931,7 +932,7 @@ try {
   assert.equal(autoUpdatedRemote.extra.codex_7d_used_percent, 42, "覆盖更新应保留原有远程用量字段");
   assert.equal(autoUpdatedRemote.extra.privacy_mode, "training_off", "覆盖更新应保留后端写回的隐私状态");
   assert.equal(Object.hasOwn(autoUpdatedRemote, "group_ids"), false, "覆盖更新不应改动远程分组");
-  assert.equal(autoUpdatedRemote.concurrency, 30, "自动上传应给已有账号套用默认并发数");
+  assert.equal(Object.hasOwn(autoUpdatedRemote, "concurrency"), false, "自动上传更新已有账号时不应改动并发数，即使设置里填写了并发数");
   assert.deepEqual(autoUpdatedRemote.credentials.model_mapping, defaultModelMapping, "自动上传应给已有账号套用默认模型白名单");
   assert.equal(autoUpdatedRemote.priority, 1);
   assert.equal(autoUpdatedRemote.rate_multiplier, 1);
