@@ -11,6 +11,8 @@ export const SUB2API_EXTRA_DEFAULTS = Object.freeze({
   codex_fingerprint_mode: "off",
   openai_long_context_billing_enabled: false,
   openai_request_timezone: "America/Los_Angeles",
+  // 对应后台的“自动同步模型白名单”。部分版本缺省为关闭，因此显式写入。
+  model_whitelist_auto_sync: Object.freeze({ enabled: true }),
 });
 
 // “允许使用的模型”留空时使用的默认白名单。

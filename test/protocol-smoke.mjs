@@ -367,6 +367,7 @@ function assertSub2ApiDefaults(account) {
   assert.equal(account.extra.codex_fingerprint_mode, "off");
   assert.equal(account.extra.openai_long_context_billing_enabled, false);
   assert.equal(account.extra.openai_request_timezone, "America/Los_Angeles");
+  assert.deepEqual(account.extra.model_whitelist_auto_sync, { enabled: true });
   for (const key of ["privacy_mode", "openai_oauth_responses_websockets_v2_enabled", "openai_oauth_responses_websockets_v2_mode"]) {
     assert.equal(Object.hasOwn(account.extra, key), false, `${key} 不应写入导入文件`);
   }

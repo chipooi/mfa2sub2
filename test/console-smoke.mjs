@@ -805,6 +805,7 @@ try {
   assert.equal(uploadedAccounts[0].auto_pause_on_expired, true);
   assert.equal(Object.hasOwn(uploadedAccounts[0], "load_factor"), false, "负载因子留空时不应写入");
   assert.equal(uploadedAccounts[0].extra.openai_request_timezone, "America/Los_Angeles");
+  assert.deepEqual(uploadedAccounts[0].extra.model_whitelist_auto_sync, { enabled: true }, "上传时应默认开启自动同步模型白名单");
   assert.equal(SUB2API_DEFAULT_MODELS.length, 22);
   assert.deepEqual(uploadedAccounts[0].credentials.model_mapping, defaultModelMapping, "模型白名单留空时应使用默认列表");
   assert.equal(Object.hasOwn(uploadedAccounts[0].extra, "privacy_mode"), false, "privacy_mode 是后端执行结果，不应由上传方预设");
@@ -900,6 +901,7 @@ try {
       codex_7d_used_percent: 42,
       openai_long_context_billing_enabled: true,
       openai_request_timezone: "Asia/Tokyo",
+      model_whitelist_auto_sync: { enabled: false },
       privacy_mode: "training_off",
     },
   }];
@@ -938,6 +940,7 @@ try {
   assert.equal(Object.hasOwn(autoUpdatedRemote, "load_factor"), false, "负载因子留空时不应写入");
   assert.equal(autoUpdatedRemote.extra.openai_long_context_billing_enabled, false);
   assert.equal(autoUpdatedRemote.extra.openai_request_timezone, "America/Los_Angeles");
+  assert.deepEqual(autoUpdatedRemote.extra.model_whitelist_auto_sync, { enabled: true }, "自动上传应给已有账号开启自动同步模型白名单");
   assert.equal(autoUpdatedRemote.extra.codex_fingerprint_mode, "session", "设置里填写的值应优先于默认值");
   assert.equal(clearedRemoteAccountIds.has(901), true);
   assert.equal(scheduledRemoteAccounts.get(901), true);
