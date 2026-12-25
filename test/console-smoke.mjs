@@ -1203,32 +1203,22 @@ try {
   assert.ok(freeThenBizJob);
   assert.ok(alwaysFreeJob);
 
-  const isFreeSkipped = (value) => value.status === "completed" && value.autoUploadStatus === "skipped";
-  const alwaysFreeDone = await waitForJob(headers, alwaysFreeJob.id, isFreeSkipped);
-  assert.equal(alwaysFreeDone.attempt, 1, "登录结果为 free 时不应自动重登");
-  assert.equal(alwaysFreeDone.planType, "free");
-  assert.match(alwaysFreeDone.prompt, /账号为 free，不再自动重登/);
-  assert.equal((await waitForJob(headers, freeThenBizJob.id, isFreeSkipped)).attempt, 1);
-
-  // 手动重新登录不受限制，变回付费后照常上传。
-  const reloginFreeThenBiz = async (settled) => {
-    const response = await fetch(`${baseUrl}/api/jobs/${freeThenBizJob.id}/relogin`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        autoUploadSub2Api: true,
-        sub2apiConfig: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"], codexFingerprintMode: "session" },
-      }),
-    });
-    assert.equal(response.status, 200, await response.text());
-    return waitForJob(headers, freeThenBizJob.id, settled);
-  };
-  await reloginFreeThenBiz((value) => isFreeSkipped(value) && value.attempt === 2);
-  const freeThenBizDone = await reloginFreeThenBiz(
+  const freeThenBizDone = await waitForJob(
+    headers,
+    freeThenBizJob.id,
     (value) => value.status === "completed" && value.autoUploadStatus === "uploaded",
   );
-  assert.equal(freeThenBizDone.attempt, 3);
+  assert.equal(freeThenBizDone.attempt, 3, "首次登录前两次 free 应触发 2 次自动重登，第 3 次变回付费后上传");
   assert.equal(freeThenBizDone.planType, "self_serve_business_prolite");
+
+  const alwaysFreeDone = await waitForJob(
+    headers,
+    alwaysFreeJob.id,
+    (value) => value.status === "completed" && value.autoUploadStatus === "skipped",
+  );
+  assert.equal(alwaysFreeDone.attempt, 4, "首次登录 1 次 + 最多自动重登 3 次 = 总计 4 次");
+  assert.equal(alwaysFreeDone.planType, "free");
+  assert.match(alwaysFreeDone.prompt, /账号为 free，不再自动重登/);
   assert.equal(uploadedAccounts.length, 1, "只应上传拿到 business 的账号，不应上传 always-free");
   assert.equal(uploadedAccounts[0].credentials.email, "free-then-business@example.com");
 
@@ -1875,8 +1865,10 @@ try {
   const monitorFreeText = await monitorFreeResponse.text();
   assert.equal(monitorFreeResponse.status, 201, monitorFreeText);
   const monitorFreeJobId = JSON.parse(monitorFreeText).job.id;
-  const isFreePlanConfirmed = (value) => value.status === "completed" && value.planType === "free";
+  // 首次登录的 3 次重试之间也会短暂显示已完成，要等最终结论出现才算确认。
+  const isFreePlanConfirmed = (value) => value.status === "completed" && /账号为 free，不再自动重登/.test(value.prompt || "");
   const confirmedFreeJob = await waitForJob(headers, monitorFreeJobId, isFreePlanConfirmed);
+  assert.equal(confirmedFreeJob.attempt, 4);
   remoteErrorAccounts = [{
     id: 90,
     name: "oauth---always-free@example.com",
@@ -1902,6 +1894,7 @@ try {
   await waitForJob(headers, monitorFreeJobId, (value) => (
     isFreePlanConfirmed(value) && value.attempt === confirmedFreeJob.attempt + 1
   ));
+  // 手动重新登录不算首次登录，仍是 free 时只登录这一次。
   await checkFreeAccountSkipped(confirmedFreeJob.attempt + 1);
   const deleteMonitorFreeResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
     method: "POST",
@@ -1909,6 +1902,47 @@ try {
     body: JSON.stringify({ ids: [monitorFreeJobId] }),
   });
   assert.equal(deleteMonitorFreeResponse.status, 200, await deleteMonitorFreeResponse.text());
+
+  // 付费号上传后失效，巡检重登一次变成 free 就停，不再重试。
+  const downgradedResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: "business-then-free@example.com", password: "saved-test-password" }),
+  });
+  const downgradedText = await downgradedResponse.text();
+  assert.equal(downgradedResponse.status, 201, downgradedText);
+  const downgradedJobId = JSON.parse(downgradedText).job.id;
+  const paidJob = await waitForJob(headers, downgradedJobId, (value) => value.status === "completed" && value.autoRepairEligible);
+  assert.deepEqual([paidJob.attempt, paidJob.planType], [1, "self_serve_business_prolite"]);
+  remoteErrorAccounts = [{
+    id: 91,
+    name: "oauth---business-then-free@example.com",
+    platform: "openai",
+    type: "oauth",
+    status: "error",
+    error_message: "OAuth 401: Your authentication token has expired.",
+    credentials: { email: "business-then-free@example.com" },
+    group_ids: [7],
+  }];
+  const checkDowngraded = async () => {
+    const response = await fetch(`${baseUrl}/api/sub2api/monitor/check`, { method: "POST", headers });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const { result } = JSON.parse(text);
+    return [result.started, result.freePlan];
+  };
+  assert.deepEqual(await checkDowngraded(), [1, 0], "付费号失效后应由巡检重登");
+  const downgradedJob = await waitForJob(headers, downgradedJobId, isFreePlanConfirmed);
+  assert.deepEqual([downgradedJob.attempt, downgradedJob.planType, downgradedJob.autoUploadStatus], [2, "free", "skipped"]);
+  assert.deepEqual(await checkDowngraded(), [0, 1], "重登变成 free 后巡检应跳过");
+  const downgradedSettled = await waitForJob(headers, downgradedJobId, (value) => value.status === "completed");
+  assert.equal(downgradedSettled.attempt, 2, "重登变成 free 后不应再重试");
+  const deleteDowngradedResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [downgradedJobId] }),
+  });
+  assert.equal(deleteDowngradedResponse.status, 200, await deleteDowngradedResponse.text());
 
   const bannedCreateResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",

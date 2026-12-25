@@ -2744,7 +2744,7 @@ function PlanTypeBadge({ job }) {
   const plan = String(job.planType || "").trim().toLowerCase();
   if (!plan) return null;
   if (plan === "free") {
-    return <span className="plan-pill free" title="free 账号不再自动重登，可手动重新登录">FREE</span>;
+    return <span className="plan-pill free" title="首次登录为 free 时会自动重登 3 次，之后不再自动重登，可手动重新登录">FREE</span>;
   }
   const label = plan.includes("business")
     ? "BUSINESS"

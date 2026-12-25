@@ -278,7 +278,7 @@ try {
     return;
   }
 
-  if (["free-then-business@example.com", "always-free@example.com"].includes(args.email)) {
+  if (["free-then-business@example.com", "always-free@example.com", "business-then-free@example.com"].includes(args.email)) {
     const attemptPath = `${args.sub2apiOut}.free-plan-attempt`;
     let attempt = 0;
     try {
@@ -286,9 +286,9 @@ try {
     } catch {}
     attempt += 1;
     await fs.writeFile(attemptPath, String(attempt));
-    const planType = args.email === "free-then-business@example.com" && attempt >= 3
-      ? "self_serve_business_prolite"
-      : "free";
+    const isPaid = (args.email === "free-then-business@example.com" && attempt >= 3)
+      || (args.email === "business-then-free@example.com" && attempt === 1);
+    const planType = isPaid ? "self_serve_business_prolite" : "free";
     await writeCompleted(args.sub2apiOut, args.email, `plan-attempt-${attempt}`, { planType });
     return;
   }

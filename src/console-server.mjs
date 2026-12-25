@@ -47,6 +47,8 @@ const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
 const SUB2API_PROXY_CURSOR_FILENAME = "sub2api-proxy-cursor.json";
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
+// 只用于首次登录：结果是 free 时最多再自动重登几次。
+const MAX_FIRST_LOGIN_FREE_RETRIES = 3;
 const MANUAL_EMAIL_OTP_REASON = "邮箱验证码由用户手动输入";
 const MAIL_POLL_INTERVAL_MS = 2_500;
 const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
@@ -1046,6 +1048,7 @@ async function startJob(email, credentials = {}, proxyUrl = null, options = {}) 
     autoUploadError: null,
     autoUploadedAt: null,
     planType: null,
+    freePlanRetriesLeft: MAX_FIRST_LOGIN_FREE_RETRIES,
     ...newSmsState(),
   };
   beginAuthorizationAutomationAttempt(job, "initial");
@@ -1236,6 +1239,16 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
     const planType = await readExportedAccountPlanType(job.outputPath);
     job.planType = planType || null;
     const nowIso = new Date().toISOString();
+    if (isFreePlanType(planType) && job.freePlanRetriesLeft > 0 && !job.autoRepairOperation) {
+      job.freePlanRetriesLeft -= 1;
+      job.loginCheckpointAvailable = false;
+      job.status = "completed";
+      await forceReloginJob(job, {}, { freePlanRetry: MAX_FIRST_LOGIN_FREE_RETRIES - job.freePlanRetriesLeft });
+      scheduleQueuedJobs();
+      return;
+    }
+    // 已有登录结论，之后再登录都不算首次登录。
+    job.freePlanRetriesLeft = 0;
     if (isFreePlanType(planType)) {
       job.loginCheckpointAvailable = false;
       job.status = "completed";
@@ -1440,7 +1453,7 @@ async function forceReloginJob(job, options = {}, context = {}) {
   job.proxyAttemptParserTail = "";
   job.mailCandidateCounts.clear();
   job.attempt += 1;
-  if (!context.autoRepair) {
+  if (!context.autoRepair && !context.freePlanRetry) {
     clearAutoRepairBlock(job);
     job.autoRepairPendingAccountIds = [];
     job.autoRepairPendingBackend = null;
@@ -1455,20 +1468,28 @@ async function forceReloginJob(job, options = {}, context = {}) {
   }
   beginAuthorizationAutomationAttempt(
     job,
-    context.autoRepair ? "sub2api_monitor" : "manual_relogin",
+    context.freePlanRetry ? "free_plan_relogin" : (context.autoRepair ? "sub2api_monitor" : "manual_relogin"),
   );
   recordJobOperation(
     job,
-    context.autoRepair ? "automatic_relogin" : "relogin",
+    context.freePlanRetry ? "free_plan_relogin" : (context.autoRepair ? "automatic_relogin" : "relogin"),
   );
   appendJobLog(
     job,
-    `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录${job.sub2apiProxyId && job.sub2apiProxyLabel ? `（${options.sub2apiProxyReused ? "沿用原" : "使用"} Sub2API 代理 ${job.sub2apiProxyLabel} / #${job.sub2apiProxyId}）` : ""}。\n`,
+    context.freePlanRetry
+      ? `\n[plan-check] 第 ${job.attempt} 次授权：首次登录获取到 free 账号，暂不上传 Sub2API，正在自动重登（第 ${context.freePlanRetry}/${MAX_FIRST_LOGIN_FREE_RETRIES} 次）。\n`
+      : `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录${job.sub2apiProxyId && job.sub2apiProxyLabel ? `（${options.sub2apiProxyReused ? "沿用原" : "使用"} Sub2API 代理 ${job.sub2apiProxyLabel} / #${job.sub2apiProxyId}）` : ""}。\n`,
   );
   if (job.hasTotpCredential && !job.totpSecret) {
     appendJobLog(job, "[mfa] 本地未能读取已记录的 2FA 密钥，遇到 2FA 时需要手动输入验证码。\n");
   }
-  enqueueJob(job, "full", "正在强制重新登录并完成授权");
+  enqueueJob(
+    job,
+    "full",
+    context.freePlanRetry
+      ? `首次登录为 free，正在自动重登（第 ${context.freePlanRetry}/${MAX_FIRST_LOGIN_FREE_RETRIES} 次）`
+      : "正在强制重新登录并完成授权",
+  );
 }
 
 async function reloadMissingJobCredentials(job) {
@@ -4772,6 +4793,7 @@ async function syncCompletedOutputs(force = false) {
           child: null,
           parserTail: "",
           resultSaved: true,
+          freePlanRetriesLeft: 0,
           loginMode: metadata.login_mode === "password" || storedCredentials.password ? "password" : (mailApiUrl ? "email_otp" : metadata.login_mode || "manual"),
           password: storedCredentials.password,
           totpSecret: storedCredentials.totpSecret,
@@ -4865,6 +4887,7 @@ async function syncCompletedOutputs(force = false) {
           child: null,
           parserTail: "",
           resultSaved: false,
+          freePlanRetriesLeft: MAX_FIRST_LOGIN_FREE_RETRIES,
           loginMode: metadata.login_mode === "password" || storedCredentials.password ? "password" : (mailApiUrl ? "email_otp" : metadata.login_mode || "manual"),
           password: storedCredentials.password,
           totpSecret: storedCredentials.totpSecret,
@@ -4955,6 +4978,7 @@ async function syncCompletedOutputs(force = false) {
           child: null,
           parserTail: "",
           resultSaved: false,
+          freePlanRetriesLeft: MAX_FIRST_LOGIN_FREE_RETRIES,
           loginMode: metadata.login_mode === "password" || storedCredentials.password ? "password" : (mailApiUrl ? "email_otp" : metadata.login_mode || "manual"),
           password: storedCredentials.password,
           totpSecret: storedCredentials.totpSecret,
