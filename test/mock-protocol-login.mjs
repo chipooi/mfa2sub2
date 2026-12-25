@@ -30,6 +30,7 @@ try {
       process.exitCode = 1;
       return;
     }
+    if (args.email === "mfa-extra-email@example.com") await askExtraEmailOtp();
     const secret = args.resetTotp ? "ONSWG4TFOQQHEZLTMV2A" : "NB2W45DFOIZAQWER";
     const reusingCheckpoint = Boolean(args.resumeCheckpoint && await fileExists(args.resumeCheckpoint));
     if (reusingCheckpoint) {
@@ -265,6 +266,12 @@ try {
     return;
   }
 
+  if (args.email === "extra-email-console@example.com") {
+    await askExtraEmailOtp();
+    await writeCompleted(args.sub2apiOut, args.email, "extra-email-login");
+    return;
+  }
+
   if (args.email === "monitor-banned@example.com" && (await fileExists(args.sub2apiOut))) {
     console.error('[error] HTTP 403: { "error": { "message": "Your account has been deactivated.", "code": "account_deactivated" } }');
     process.exitCode = 1;
@@ -328,6 +335,19 @@ try {
 } finally {
   rl.close();
 }
+}
+
+// 2FA 自动通过后又要求邮箱验证码，日志顺序与真实登录一致。
+async function askExtraEmailOtp() {
+  console.log("[3/5] Password login page reached.");
+  console.log("[ok] Password accepted");
+  console.log("[mfa] TOTP 2FA challenge reached.");
+  console.log("[mfa] Generated a 6-digit code from the configured 2FA key.");
+  console.log("[ok] 2FA verification accepted");
+  console.log(`[email-otp-requested-at] ${new Date().toISOString()}`);
+  console.log("[3/5] Extra email verification required after sign-in. Enter code, or type r to resend.");
+  const code = await rl.question("Email OTP (r=resend, q=quit): ");
+  if (code !== "123456") throw new Error(`unexpected email code ${code}`);
 }
 
 async function writeCompleted(outputPath, email, tokenPrefix = "test", options = {}) {

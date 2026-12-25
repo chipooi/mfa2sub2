@@ -18,6 +18,7 @@ let totpEnabled = false;
 let disabledFactorIds = [];
 let logoutAllCount = 0;
 let passwordVerifySentinelCount = 0;
+let extraEmailCheckPending = false;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", base);
@@ -52,8 +53,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && url.pathname === "/api/auth/signin/openai") {
     chatgptWorkspaceSelected = false;
     chatgptLoginComplete = false;
+    extraEmailCheckPending = false;
     selectedEmail = url.searchParams.get("login_hint") || selectedEmail;
-    const passwordMode = selectedEmail !== "email-mfa@example.com";
+    const passwordMode = !["email-mfa@example.com", "extra-email@example.com", "extra-email-loop@example.com"].includes(selectedEmail);
     return sendJson(res, 200, { url: `${base}/api/accounts/authorize?mode=${passwordMode ? "password" : "email"}` });
   }
   if (req.method === "GET" && url.pathname === "/api/accounts/authorize") {
@@ -86,6 +88,11 @@ const server = http.createServer(async (req, res) => {
     const payload = parseJson(body);
     if (payload.code !== "123456" || Object.keys(payload).length !== 1) {
       return sendJson(res, 400, { error: { message: "invalid email code" } });
+    }
+    if (selectedEmail === "extra-email-loop@example.com") return sendJson(res, 200, extraEmailPayload());
+    if (extraEmailCheckPending) {
+      extraEmailCheckPending = false;
+      return sendJson(res, 200, workspacePayload());
     }
     return sendJson(res, 200, mfaPayload());
   }
@@ -171,16 +178,11 @@ const server = http.createServer(async (req, res) => {
         page: { type: "workspace" },
       });
     }
-    return sendJson(res, 200, {
-      continue_url: `${base}/workspace`,
-      page: { type: "workspace" },
-      "oai-client-auth-session": {
-        workspaces: [
-          { id: organizationWorkspaceId, kind: "organization" },
-          { id: personalWorkspaceId, kind: "personal" },
-        ],
-      },
-    });
+    if (["extra-email@example.com", "extra-email-loop@example.com"].includes(selectedEmail)) {
+      extraEmailCheckPending = true;
+      return sendJson(res, 200, extraEmailPayload());
+    }
+    return sendJson(res, 200, workspacePayload());
   }
   if (req.method === "GET" && url.pathname === "/workspace") {
     return sendText(res, 200, "<html><title>Select workspace</title></html>", "text/html");
@@ -259,6 +261,26 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => console.log(`[ok] Mock password/MFA server: ${base}`));
+
+function extraEmailPayload() {
+  return {
+    continue_url: `${base}/email-verification?auth_page=mock`,
+    page: { type: "email_otp_verification" },
+  };
+}
+
+function workspacePayload() {
+  return {
+    continue_url: `${base}/workspace`,
+    page: { type: "workspace" },
+    "oai-client-auth-session": {
+      workspaces: [
+        { id: organizationWorkspaceId, kind: "organization" },
+        { id: personalWorkspaceId, kind: "personal" },
+      ],
+    },
+  };
+}
 
 function mfaPayload() {
   return {

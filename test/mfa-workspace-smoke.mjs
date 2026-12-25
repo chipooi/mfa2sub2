@@ -177,6 +177,32 @@ try {
     assert.equal(server.exitCode, null, "钥匙串出错后服务应继续运行");
   }
 
+  // 旧 2FA 自动通过后又要求邮箱验证码：必须停在可以输入的状态。
+  const extraEmailBatch = await apiJson(token, "/api/mfa/jobs/batch", {
+    method: "POST",
+    body: JSON.stringify({
+      text: `mfa-extra-email@example.com----MfaPass321!----${oldSecret}`,
+      action: "reset_2fa",
+    }),
+  });
+  const extraEmailId = extraEmailBatch.jobs[0].id;
+  const findExtraEmailJob = async (status) => {
+    const page = await apiJson(token, "/api/mfa/jobs?page=1");
+    const job = page.jobs.find((item) => item.id === extraEmailId);
+    return job?.status === status ? job : null;
+  };
+  const extraEmailJob = await waitForCondition(() => findExtraEmailJob("email_otp"));
+  assert.equal(extraEmailJob.prompt, "登录还需要邮箱验证码，请输入邮箱里最新收到的一封");
+  await apiJson(token, `/api/mfa/jobs/${extraEmailId}/input`, {
+    method: "POST",
+    body: JSON.stringify({ action: "email_otp", value: "123456" }),
+  });
+  await waitForCondition(() => findExtraEmailJob("completed"));
+  await apiJson(token, "/api/mfa/jobs/delete-batch", {
+    method: "POST",
+    body: JSON.stringify({ ids: [extraEmailId] }),
+  });
+
   // Cross-page failed filter + one-click delete-failed test:
   // Create 2 failing accounts first, then 21 newer idle accounts so the 2 failed accounts sit on Page 2.
   const failedBatch = await apiJson(token, "/api/mfa/jobs/batch", {

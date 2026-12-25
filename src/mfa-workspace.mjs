@@ -808,15 +808,19 @@ export function createMfaWorkspace(deps) {
           ? "邮箱验证码错误，请重新输入或重发"
           : mailApiUrlForJob(job)
             ? "正在等待邮件接口返回验证码，也可以手动输入"
-            : "请输入邮箱验证码",
+            : scan.includes("[3/5] Extra email verification required after sign-in.")
+              ? "登录还需要邮箱验证码，请输入邮箱里最新收到的一封"
+              : "请输入邮箱验证码",
       );
       if (mailApiUrlForJob(job)) void beginMailPolling(job);
     }
     const mfaReachedIndex = scan.lastIndexOf("[mfa] TOTP 2FA challenge reached.");
     const mfaPromptIndex = scan.lastIndexOf("2FA OTP (6 digits, q=quit):");
-    if (mfaReachedIndex > mfaPromptIndex) {
+    // 2FA 之后又要求邮箱验证码时，旧的 2FA 日志还在扫描范围内，不能把输入框盖掉。
+    const emailPromptIndex = scan.lastIndexOf("Email OTP (r=resend, q=quit):");
+    if (mfaReachedIndex > Math.max(mfaPromptIndex, emailPromptIndex)) {
       setStage(job, "working", job.totpSecret ? "正在使用旧 2FA 密钥自动验证" : "正在准备 2FA 验证");
-    } else if (mfaPromptIndex > mfaReachedIndex) {
+    } else if (mfaPromptIndex > Math.max(mfaReachedIndex, emailPromptIndex)) {
       setStage(job, "mfa_otp", "请输入旧 2FA 的 6 位动态验证码");
     }
     if (scan.includes("2FA setup OTP (6 digits, q=quit):")) {

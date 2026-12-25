@@ -21,6 +21,7 @@ const DEFAULT_SUB2API_OUT = "tmp/sub2api-import-oauth.json";
 const DEFAULT_TOTP_RESULT = "tmp/chatgpt-totp-setup.json";
 const DEFAULT_PASSWORD_ADD_RESULT = "tmp/chatgpt-password-add-result.json";
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_EXTRA_EMAIL_CHECKS = 2;
 const PROFILE_MIN_AGE = 20;
 const PROFILE_MAX_AGE = 50;
 const PROFILE_FIRST_NAMES = [
@@ -1222,6 +1223,8 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
 
   let authenticated;
   let loginMethod;
+  // 最近一次可能触发新邮件的步骤的开始时间，用来排除更早发出的旧验证码。
+  let challengeStartedAt = new Date().toISOString();
   if (isPasswordLoginPage(authPage.finalUrl)) {
     loginMethod = "password";
     console.log("[3/5] Password login page reached.");
@@ -1272,25 +1275,45 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
     throw new Error(`UNEXPECTED_LOGIN_PAGE: Expected password or email verification, received ${pathname}`);
   }
 
-  const mfaRequired = isMfaChallengePayload(authenticated);
-  authenticated = await completeTotpMfaIfNeeded(client, {
-    authBase,
-    rl,
-    deviceId,
-    payload: authenticated,
-    totpSecret,
-    referer: authPage.finalUrl,
-  });
-  authenticated = await completeAccountProfileIfNeeded(client, {
-    authBase,
-    deviceId,
-    payload: authenticated,
-  });
-  authenticated = await selectChatgptLoginWorkspaceIfNeeded(client, {
-    authBase,
-    payload: authenticated,
-  });
-  const callback = await continueFlow(client, authenticated);
+  let mfaRequired = false;
+  let callback = null;
+  let referer = authPage.finalUrl;
+  for (let extraEmailChecks = 0; ; extraEmailChecks += 1) {
+    if (isMfaChallengePayload(authenticated)) {
+      mfaRequired = true;
+      challengeStartedAt = new Date().toISOString();
+    }
+    authenticated = await completeTotpMfaIfNeeded(client, {
+      authBase,
+      rl,
+      deviceId,
+      payload: authenticated,
+      totpSecret,
+      referer,
+    });
+    authenticated = await completeAccountProfileIfNeeded(client, {
+      authBase,
+      deviceId,
+      payload: authenticated,
+    });
+    authenticated = await selectChatgptLoginWorkspaceIfNeeded(client, {
+      authBase,
+      payload: authenticated,
+    });
+    callback = await continueFlow(client, authenticated);
+
+    // 密码和 2FA 都通过后，OpenAI 仍可能再要求一次邮箱验证码。
+    // 不处理就继续授权的话，网页登录并未完成，Codex 授权会被退回登录页。
+    if (!isEmailVerificationPage(callback?.finalUrl)) break;
+    if (extraEmailChecks >= MAX_EXTRA_EMAIL_CHECKS) {
+      throw new Error("EMAIL_VERIFICATION_REPEATED: 邮箱验证码已通过，但 OpenAI 仍要求再次验证邮箱，请稍后重试");
+    }
+    referer = callback.finalUrl;
+    console.log(`[email-otp-requested-at] ${challengeStartedAt}`);
+    console.log("[3/5] Extra email verification required after sign-in. Enter code, or type r to resend.");
+    challengeStartedAt = new Date().toISOString();
+    authenticated = await verifyEmailOtp(client, { authBase, rl, deviceId, referer });
+  }
   return {
     deviceId,
     authSessionLoggingId,

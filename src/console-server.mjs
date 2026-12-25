@@ -2026,6 +2026,7 @@ function consumeOutput(job, rawText) {
   if (scan.includes("Email OTP (r=resend, q=quit):")) {
     markAuthorizationRequirement(job, "emailOtp");
     const rejected = scan.includes("[email-otp-rejected]");
+    const extraCheck = scan.includes("[3/5] Extra email verification required after sign-in.");
     setStage(
       job,
       "email_otp",
@@ -2033,7 +2034,9 @@ function consumeOutput(job, rawText) {
         ? "邮箱验证码错误，请重新输入或重新发送"
         : job.mailApiUrl
           ? "正在等待收码接口返回新验证码，也可以手动输入"
-          : "请输入邮箱验证码",
+          : extraCheck
+            ? "登录还需要邮箱验证码，请输入邮箱里最新收到的一封"
+            : "请输入邮箱验证码",
     );
     if (job.mailApiUrl) void beginMailPolling(job);
   }
@@ -2047,11 +2050,12 @@ function consumeOutput(job, rawText) {
   }
   const mfaReachedIndex = scan.lastIndexOf("[mfa] TOTP 2FA challenge reached.");
   const mfaPromptIndex = scan.lastIndexOf("2FA OTP (6 digits, q=quit):");
-  if (mfaReachedIndex > mfaPromptIndex) {
-    markAuthorizationRequirement(job, "mfa");
+  if (mfaReachedIndex >= 0 || mfaPromptIndex >= 0) markAuthorizationRequirement(job, "mfa");
+  // 2FA 之后又要求邮箱验证码时，旧的 2FA 日志还在扫描范围内，不能把输入框盖掉。
+  const emailPromptIndex = scan.lastIndexOf("Email OTP (r=resend, q=quit):");
+  if (mfaReachedIndex > Math.max(mfaPromptIndex, emailPromptIndex)) {
     setStage(job, "working", job.totpSecret ? "正在自动完成 2FA 验证" : "正在准备 2FA 验证");
-  } else if (mfaPromptIndex > mfaReachedIndex) {
-    markAuthorizationRequirement(job, "mfa");
+  } else if (mfaPromptIndex > Math.max(mfaReachedIndex, emailPromptIndex)) {
     setStage(job, "mfa_otp", "请输入 6 位 2FA 验证码");
   }
   if (scan.includes("[mfa] Generated a 6-digit code from the configured 2FA key.")) {

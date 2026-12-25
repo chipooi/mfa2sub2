@@ -166,6 +166,42 @@ try {
   assert.equal(stateAfterBusinessWorkspace.chatgptWorkspaceSelected, true);
   assert.equal(stateAfterBusinessWorkspace.workspaceSelectionCount, 8);
 
+  // 密码和 2FA 都通过后，OpenAI 又要求一次邮箱验证码。
+  const extraEmailArgs = (email, name) => [
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--email", email,
+    "--chatgpt-base", baseUrl,
+    "--auth-base", baseUrl,
+    "--output-mode", "sub2api",
+    "--sub2api-out", path.join(tempRoot, `${name}.json`),
+    "--checkpoint", path.join(tempRoot, `${name}-checkpoint.json`),
+    "--verbose",
+  ];
+  const extraEmailEnv = {
+    CHATGPT_LOGIN_PASSWORD: "local-test-password",
+    CHATGPT_TOTP_SECRET: "JBSWY3DPEHPK3PXP",
+  };
+  const extraEmailLogin = await runNode(extraEmailArgs("extra-email@example.com", "extra-email"), extraEmailEnv, [
+    { pattern: /Email OTP \(r=resend/, value: "000000" },
+    { pattern: /\[email-otp-rejected\][\s\S]*Email OTP \(r=resend/, value: "123456" },
+  ]);
+  assert.equal(extraEmailLogin.code, 0, processFailure(extraEmailLogin));
+  assert.match(
+    extraEmailLogin.output,
+    /\[ok\] 2FA verification accepted[\s\S]*\[email-otp-requested-at\][^\n]*\n\[3\/5\] Extra email verification required after sign-in\./,
+  );
+  assert.doesNotMatch(extraEmailLogin.output, /\[auth-expired\]|CODEX_AUTH_LOGIN_REQUIRED/);
+  const extraEmailExport = JSON.parse(await fs.readFile(path.join(tempRoot, "extra-email.json"), "utf8"));
+  assert.equal(extraEmailExport.accounts?.[0]?.credentials?.email, "extra-email@example.com");
+
+  const extraEmailLoop = await runNode(
+    extraEmailArgs("extra-email-loop@example.com", "extra-email-loop"),
+    extraEmailEnv,
+    [1, 2].map(() => ({ pattern: /Email OTP \(r=resend/, value: "123456" })),
+  );
+  assert.equal(extraEmailLoop.code, 1, processFailure(extraEmailLoop));
+  assert.match(extraEmailLoop.output, /EMAIL_VERIFICATION_REPEATED/);
+
   const setupTotp = await runNode([
     path.join(projectRoot, "src", "protocol-login.mjs"),
     "--email", "setup-totp@example.com",

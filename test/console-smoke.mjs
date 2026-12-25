@@ -438,6 +438,37 @@ try {
   assert.equal(manuallyVerifiedJob.autoRepairEligible, false);
   assert.match(manuallyVerifiedJob.autoRepairEligibilityReason, /手动输入/);
 
+  // 密码和 2FA 自动通过后又要求邮箱验证码：必须停在可以输入的状态。
+  const extraEmailResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      email: "extra-email-console@example.com",
+      password: "saved-test-password",
+      totpSecret: "JBSWY3DPEHPK3PXP",
+    }),
+  });
+  const extraEmailText = await extraEmailResponse.text();
+  assert.equal(extraEmailResponse.status, 201, extraEmailText);
+  const extraEmailJobId = JSON.parse(extraEmailText).job.id;
+  const extraEmailJob = await waitForJob(headers, extraEmailJobId, (value) => value.status === "email_otp");
+  assert.equal(extraEmailJob.prompt, "登录还需要邮箱验证码，请输入邮箱里最新收到的一封");
+  const extraEmailInput = await fetch(`${baseUrl}/api/jobs/${extraEmailJobId}/input`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "email_otp", value: "123456" }),
+  });
+  assert.equal(extraEmailInput.status, 200, await extraEmailInput.text());
+  const extraEmailDone = await waitForJob(headers, extraEmailJobId, (value) => value.status === "completed");
+  assert.equal(extraEmailDone.autoRepairEligible, false);
+  assert.match(extraEmailDone.autoRepairEligibilityReason, /邮箱验证码由用户手动输入/);
+  const deleteExtraEmailResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [extraEmailJobId] }),
+  });
+  assert.equal(deleteExtraEmailResponse.status, 200, await deleteExtraEmailResponse.text());
+
   const phoneFallbackResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
     headers,
@@ -1729,9 +1760,9 @@ try {
   const monitorFreeText = await monitorFreeResponse.text();
   assert.equal(monitorFreeResponse.status, 201, monitorFreeText);
   const monitorFreeJobId = JSON.parse(monitorFreeText).job.id;
-  const confirmedFreeJob = await waitForJob(headers, monitorFreeJobId, (value) => (
-    value.status === "completed" && value.freePlanReloginCount === 3
-  ));
+  // 计数会在最后一次重登开始前就变成 3，要等最终结论出现才算确认。
+  const isFreePlanConfirmed = (value) => value.status === "completed" && /已自动重登 3 次仍为 free/.test(value.prompt || "");
+  const confirmedFreeJob = await waitForJob(headers, monitorFreeJobId, isFreePlanConfirmed);
   remoteErrorAccounts = [{
     id: 90,
     name: "oauth---always-free@example.com",
@@ -1755,7 +1786,7 @@ try {
   const manualFreeRelogin = await fetch(`${baseUrl}/api/jobs/${monitorFreeJobId}/relogin`, { method: "POST", headers, body: "{}" });
   assert.equal(manualFreeRelogin.status, 200, await manualFreeRelogin.text());
   await waitForJob(headers, monitorFreeJobId, (value) => (
-    value.status === "completed" && value.attempt === confirmedFreeJob.attempt + 4 && value.freePlanReloginCount === 3
+    isFreePlanConfirmed(value) && value.attempt === confirmedFreeJob.attempt + 4
   ));
   await checkFreeAccountSkipped(confirmedFreeJob.attempt + 4);
   const deleteMonitorFreeResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
