@@ -43,6 +43,7 @@ import {
   Zap,
 } from "lucide-react";
 import "./styles.css";
+import { credentialFailureText } from "./credential-failures.js";
 import MfaWorkspace from "./MfaWorkspace.jsx";
 
 const POLL_INTERVAL_MS = 900;
@@ -57,6 +58,7 @@ function App() {
   const [theme, setTheme] = useState(readThemeSetting);
   const [token, setToken] = useState("");
   const [features, setFeatures] = useState({});
+  const [credentialFailure, setCredentialFailure] = useState("");
   const [jobs, setJobs] = useState([]);
   const [activeSection, setActiveSection] = useState("auth");
   const [authFilter, setAuthFilter] = useState("all");
@@ -930,6 +932,7 @@ function App() {
       setBatchError("");
       setBatchOpen(false);
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setBatchError(requestError.message);
     } finally {
@@ -1020,9 +1023,10 @@ function App() {
       const proxyHint = data.proxyPoolRefreshed
         ? `，已获取最新代理池 ${data.proxyPoolCount} 个${data.proxyPoolLoginEnabled ? "并按序分配登录 IP" : ""}`
         : "";
-      pushToast(`已启动 ${selectedJobIds.size} 个账号重新授权${proxyHint}${sub2apiConfigured ? "，完成后自动上传 Sub2API" : ""}`);
+      pushToast(`已启动 ${data.started} 个账号重新授权${proxyHint}${sub2apiConfigured ? "，完成后自动上传 Sub2API" : ""}`);
       setSelectedJobIds(new Set());
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -1056,6 +1060,7 @@ function App() {
       pushToast(`已开始重新登录并授权 ${data.started} 个账号${proxyHint}${sub2apiConfigured ? "，完成后自动上传 Sub2API" : ""}${data.skipped ? `（跳过 ${data.skipped} 个）` : ""}`);
       setSelectedJobIds(new Set());
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -1088,7 +1093,7 @@ function App() {
     if (!window.confirm(`确定删除选中的 ${selectedJobIds.size} 条任务吗？对应的本地授权文件也会被删除。`)) return;
     setBatchAction("delete");
     try {
-      await apiFetch(token, "/api/jobs/delete-batch", {
+      const data = await apiFetch(token, "/api/jobs/delete-batch", {
         method: "POST",
         body: JSON.stringify({ ids: [...selectedJobIds] }),
       });
@@ -1097,6 +1102,7 @@ function App() {
       setSelectedJobIds(new Set());
       pushToast(`已删除 ${count} 条任务`, "info");
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -1130,6 +1136,7 @@ function App() {
       }
       pushToast(`已一键删除 ${data.deleted || 0} 个失败/无法登录任务`, "info");
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -1378,6 +1385,13 @@ function App() {
             <CircleAlert size={17} />
             <span>{error}</span>
             <button type="button" onClick={() => setError("")} title="关闭"><X size={15} /></button>
+          </div>
+        )}
+        {activeSection === "auth" && credentialFailure && (
+          <div className="global-error" role="alert">
+            <CircleAlert size={17} />
+            <span>{credentialFailure}</span>
+            <button type="button" onClick={() => setCredentialFailure("")} title="关闭"><X size={15} /></button>
           </div>
         )}
 

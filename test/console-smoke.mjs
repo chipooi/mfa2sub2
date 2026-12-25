@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -914,6 +915,45 @@ try {
   updatedRemoteAccounts.clear();
   clearedRemoteAccountIds.clear();
   scheduledRemoteAccounts.clear();
+
+  // 钥匙串出错只影响当前账号，其他账号照常处理（用损坏的凭据文件模拟，仅 macOS）
+  if (process.platform === "darwin") {
+    const credentialRoot = path.join(outputRoot, "test-mac-credentials");
+    const credentialFile = (email) => path.join(credentialRoot, `${crypto.createHash("sha256").update(email).digest("hex")}.enc`);
+    const postJson = async (pathname, body) => {
+      const response = await fetch(`${baseUrl}${pathname}`, { method: "POST", headers, body: JSON.stringify(body) });
+      return { status: response.status, body: await response.json() };
+    };
+    await fs.mkdir(credentialRoot, { recursive: true });
+    await fs.writeFile(credentialFile("keychain-bad@example.com"), "{}");
+    const partialImport = await postJson("/api/jobs/batch", {
+      text: ["keychain-one", "keychain-bad", "keychain-two"].map((name) => `${name}@example.com----test-pass-123`).join("\n"),
+    });
+    assert.equal(partialImport.status, 201, JSON.stringify(partialImport.body));
+    assert.equal(partialImport.body.created, 2);
+    assert.deepEqual(partialImport.body.credentialFailures.map((item) => item.email), ["keychain-bad@example.com"]);
+    assert.match(partialImport.body.credentialFailures[0].error, /加密密钥无法读取/);
+    const failedImport = await postJson("/api/jobs/batch", { text: "keychain-bad@example.com----test-pass-123" });
+    assert.equal(failedImport.status, 500, "没有任何账号成功时应整体报错");
+
+    const [firstJob, secondJob] = partialImport.body.jobs;
+    for (const job of [firstJob, secondJob]) {
+      await waitForJob(headers, job.id, (value) => value.status === "completed", job.email);
+    }
+    await fs.rm(credentialFile(firstJob.email));
+    await fs.mkdir(credentialFile(firstJob.email));
+    const partialRelogin = await postJson("/api/jobs/relogin-batch", { ids: [firstJob.id, secondJob.id], proxyUrl: "" });
+    assert.equal(partialRelogin.status, 200, JSON.stringify(partialRelogin.body));
+    assert.deepEqual([partialRelogin.body.started, partialRelogin.body.skipped], [1, 0]);
+    assert.deepEqual(partialRelogin.body.credentialFailures.map((item) => item.email), [firstJob.email]);
+    await waitForJob(headers, secondJob.id, (value) => value.status === "completed" && value.attempt >= 2, secondJob.email);
+
+    const partialDelete = await postJson("/api/jobs/delete-batch", { ids: [firstJob.id, secondJob.id] });
+    assert.equal(partialDelete.status, 200, JSON.stringify(partialDelete.body));
+    assert.equal(partialDelete.body.deleted, 2);
+    assert.deepEqual(partialDelete.body.credentialFailures.map((item) => item.email), [firstJob.email]);
+    assert.equal(child.exitCode, null, "钥匙串出错后服务应继续运行");
+  }
 
   uploadedAccounts = [];
   const autoUploadBatchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {

@@ -47,7 +47,7 @@ export function createCredentialStore(options = {}) {
   const securityRunner = options.securityRunner || runSecurity;
   const powerShellRunner = options.powerShellRunner || runPowerShell;
 
-  return {
+  return flagCredentialErrors({
     async save(email, credentials) {
       const payload = JSON.stringify({
         version: 2,
@@ -124,7 +124,42 @@ export function createCredentialStore(options = {}) {
         }
       }
     },
-  };
+  });
+}
+
+// 标记来自凭据存储的错误，批量操作据此只让对应账号报错。
+function flagCredentialErrors(store) {
+  return Object.fromEntries(Object.entries(store).map(([name, method]) => [name, async (...args) => {
+    try {
+      return await method(...args);
+    } catch (error) {
+      error.credentialStore = true;
+      throw error;
+    }
+  }]));
+}
+
+// 凭据存储错误记到对应账号，其他错误照常抛出。
+export function recordCredentialFailure(credentialFailures, email, error) {
+  if (!error?.credentialStore) throw error;
+  credentialFailures.push({ email, error: error.message });
+}
+
+// 批量处理账号：凭据存储出错的账号单独记录，其余照常处理；没有任何账号成功时才整体报错。
+export async function settleAccounts(items, credentialFailures, operation) {
+  let firstError = null;
+  const results = await Promise.all(items.map(async (item, index) => {
+    try {
+      return await operation(item, index);
+    } catch (error) {
+      recordCredentialFailure(credentialFailures, item.email, error);
+      firstError ||= error;
+      return null;
+    }
+  }));
+  const succeeded = results.filter(Boolean);
+  if (!succeeded.length && firstError) throw firstError;
+  return succeeded;
 }
 
 function defaultWindowsCredentialRoot() {
@@ -314,10 +349,18 @@ function runPowerShell(script, input = "") {
 }
 
 function runChild(command, args, input, options = {}) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const child = spawn(command, args, {
       ...options,
       stdio: ["pipe", "pipe", "pipe"],
+    });
+    // 命令无法启动时按失败处理；句柄不足时 stdin 等管道可能不存在。
+    child.on("error", (error) => resolve({ code: 1, stdout: "", stderr: error.message }));
+    if (!child.stdin) return;
+    // 命令可能不等读完输入就退出，必须接住管道错误，否则会让整个服务退出。
+    let inputFailed = false;
+    child.stdin.on("error", () => {
+      inputFailed = Boolean(input);
     });
     let stdout = "";
     let stderr = "";
@@ -327,8 +370,11 @@ function runChild(command, args, input, options = {}) {
     child.stderr.on("data", (chunk) => {
       stderr = `${stderr}${chunk}`.slice(-16_384);
     });
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code: code ?? 1, stdout: stdout.trim(), stderr: stderr.trim() }));
+    child.on("close", (code) => resolve({
+      code: code || (code === null || inputFailed ? 1 : 0),
+      stdout: stdout.trim(),
+      stderr: stderr.trim(),
+    }));
     child.stdin.end(input);
   });
 }

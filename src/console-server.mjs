@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import react from "@vitejs/plugin-react";
 import { createServer as createViteServer } from "vite";
-import { createCredentialStore } from "./credential-store.mjs";
+import { createCredentialStore, recordCredentialFailure, settleAccounts } from "./credential-store.mjs";
 import {
   fetchMailboxOtpCandidates,
   filterMailboxOtpCandidatesByRequestTime,
@@ -413,7 +413,8 @@ async function handleApi(req, res, requestUrl) {
         poolRefresh,
       );
     }
-    const results = await Promise.all(entries.map((entry, index) => withEmailJobLock(entry.email, async () => {
+    const credentialFailures = [];
+    const results = await settleAccounts(entries, credentialFailures, (entry, index) => withEmailJobLock(entry.email, async () => {
       const assigned = loginAssignments[index];
       const jobProxyUrl = assigned?.proxyUrl || manualProxyUrl;
       const existing = findJobByEmail(entry.email);
@@ -435,11 +436,12 @@ async function handleApi(req, res, requestUrl) {
         }),
         updated: false,
       };
-    })));
+    }));
     sendJson(res, 201, {
       jobs: results.map((item) => publicJob(item.job)),
       created: results.filter((item) => !item.updated).length,
       updated: results.filter((item) => item.updated).length,
+      credentialFailures,
       autoUploadEnabled: autoUploadSub2Api,
       autoUploadConfigured: Boolean(autoUploadConfig || latestSub2ApiUploadConfig || sub2ApiMonitorConfig),
       proxyPoolRefreshed: poolRefresh.refreshed,
@@ -466,8 +468,10 @@ async function handleApi(req, res, requestUrl) {
     const body = await readJson(req);
     const selected = resolveSelectedJobs(body.ids);
     const emails = [...new Set(selected.map((job) => job.email.toLowerCase()))];
-    await Promise.all(emails.map((email) => withEmailJobLock(email, () => deleteJobsByEmail(email))));
-    sendJson(res, 200, { deleted: emails.length });
+    const credentialFailures = [];
+    await Promise.all(emails.map((email) => withEmailJobLock(email, () => deleteJobsByEmail(email))
+      .catch((error) => recordCredentialFailure(credentialFailures, email, error))));
+    sendJson(res, 200, { deleted: emails.length, credentialFailures });
     return;
   }
 
@@ -482,15 +486,17 @@ async function handleApi(req, res, requestUrl) {
       && matchesAuthSearch(job, search)
     ));
     const deletedIds = [];
+    const credentialFailures = [];
     for (const target of targets) {
       await withEmailJobLock(target.email, async () => {
         const current = findJobByEmail(target.email);
         if (!current || !isDeletableFailedAuthJob(current)) return;
-        await deleteJobsByEmail(current.email);
+        await deleteJobsByEmail(current.email)
+          .catch((error) => recordCredentialFailure(credentialFailures, current.email, error));
         deletedIds.push(current.id);
       });
     }
-    sendJson(res, 200, { deleted: deletedIds.length, ids: deletedIds });
+    sendJson(res, 200, { deleted: deletedIds.length, ids: deletedIds, credentialFailures });
     return;
   }
 
@@ -502,14 +508,17 @@ async function handleApi(req, res, requestUrl) {
     );
     if (unsupported) throw httpError(409, `${unsupported.email} 当前仍在进行中，不能重新授权`);
     const { effectiveOptions, poolRefresh, loginAssignments } = await prepareBatchAutoUploadOptions(body, selected);
-    await Promise.all(selected.map((job, index) => withEmailJobLock(job.email, async () => {
+    const credentialFailures = [];
+    const started = await settleAccounts(selected, credentialFailures, (job, index) => withEmailJobLock(job.email, async () => {
       const jobOptions = applyAssignedLoginProxyToOptions(effectiveOptions, loginAssignments[index], job);
       if (job.status === "completed") await regenerateJob(job, jobOptions);
       else await retryJob(job, jobOptions);
-    })));
+      return job;
+    }));
     sendJson(res, 200, {
-      jobs: selected.map(publicJob),
-      started: selected.length,
+      jobs: started.map(publicJob),
+      started: started.length,
+      credentialFailures,
       proxyPoolRefreshed: poolRefresh.refreshed,
       proxyPoolCount: poolRefresh.count,
       proxyPoolLoginEnabled: loginAssignments.some((item) => Boolean(item?.proxyUrl)),
@@ -523,19 +532,20 @@ async function handleApi(req, res, requestUrl) {
     const eligibleTargets = selected.filter((job) => canForceRelogin(job));
     const { effectiveOptions, poolRefresh, loginAssignments } = await prepareBatchAutoUploadOptions(body, eligibleTargets);
     let assignmentIndex = 0;
-    const started = await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
+    const credentialFailures = [];
+    const eligible = await settleAccounts(selected, credentialFailures, (job) => withEmailJobLock(job.email, async () => {
       if (!canForceRelogin(job)) return null;
       const assigned = loginAssignments[assignmentIndex];
       assignmentIndex += 1;
       await forceReloginJob(job, applyAssignedLoginProxyToOptions(effectiveOptions, assigned, job));
       return job;
-    })));
-    const eligible = started.filter(Boolean);
+    }));
     if (!eligible.length) throw httpError(409, "选中的账号当前都不能重新登录");
     sendJson(res, 200, {
       jobs: eligible.map(publicJob),
       started: eligible.length,
-      skipped: selected.length - eligible.length,
+      skipped: selected.length - eligible.length - credentialFailures.length,
+      credentialFailures,
       proxyPoolRefreshed: poolRefresh.refreshed,
       proxyPoolCount: poolRefresh.count,
       proxyPoolLoginEnabled: loginAssignments.some((item) => Boolean(item?.proxyUrl)),
@@ -546,17 +556,18 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/setup-2fa-batch") {
     const body = await readJson(req);
     const selected = resolveSelectedJobs(body.ids);
-    const started = await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
+    const credentialFailures = [];
+    const eligible = await settleAccounts(selected, credentialFailures, (job) => withEmailJobLock(job.email, async () => {
       if (!canSetupTotp(job)) return null;
       await startTotpSetup(job, body);
       return job;
-    })));
-    const eligible = started.filter(Boolean);
+    }));
     if (!eligible.length) throw httpError(409, "选中的账号都不能设置 2FA");
     sendJson(res, 200, {
       jobs: eligible.map(publicJob),
       started: eligible.length,
-      skipped: selected.length - eligible.length,
+      skipped: selected.length - eligible.length - credentialFailures.length,
+      credentialFailures,
     });
     return;
   }
@@ -564,17 +575,18 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/add-password-batch") {
     const body = await readJson(req);
     const selected = resolveSelectedJobs(body.ids);
-    const started = await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
+    const credentialFailures = [];
+    const eligible = await settleAccounts(selected, credentialFailures, (job) => withEmailJobLock(job.email, async () => {
       if (!canAddPassword(job)) return null;
       await startPasswordAdd(job, body);
       return job;
-    })));
-    const eligible = started.filter(Boolean);
+    }));
     if (!eligible.length) throw httpError(409, "选中的账号当前都不能添加密码");
     sendJson(res, 200, {
       jobs: eligible.map(publicJob),
       started: eligible.length,
-      skipped: selected.length - eligible.length,
+      skipped: selected.length - eligible.length - credentialFailures.length,
+      credentialFailures,
     });
     return;
   }
@@ -3221,6 +3233,7 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
     };
     const seenRemoteAccounts = new Set();
     const poolErrors = [];
+    const credentialFailures = [];
     try {
       await syncCompletedOutputs(true);
       for (const config of activeConfigs) {
@@ -3301,7 +3314,7 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
               appendJobLog(job, `[monitor] Sub2API 号池（${config.name || config.baseUrl}）发现 ${accounts.length} 条异常记录，已自动加入重新登录并授权队列。\n`);
               await saveJobMetadata(job);
               summary.started += accounts.length;
-            });
+            }).catch((error) => recordCredentialFailure(credentialFailures, email, error));
           }
         } catch (poolError) {
           if (activeConfigs.length === 1 || shuttingDown) throw poolError;
@@ -3309,6 +3322,7 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
         }
       }
 
+      poolErrors.push(...credentialFailures.map((item) => `${item.email}：${item.error}`));
       if (poolErrors.length) {
         sub2ApiMonitorState.lastError = poolErrors.join("；").slice(0, 500);
       }
@@ -4718,11 +4732,15 @@ async function deleteJobsByEmail(email) {
     jobs.delete(job.id);
   });
   await Promise.allSettled(matching.map((job) => job.metadataWritePromise).filter(Boolean));
-  await Promise.all([
-    ...[...directories].map((directory) => fs.rm(directory, { recursive: true, force: true })),
-    deleteStoredLoginCredentials(email),
-  ]);
-  scheduleQueuedJobs();
+  try {
+    await Promise.all([
+      ...[...directories].map((directory) => fs.rm(directory, { recursive: true, force: true })),
+      deleteStoredLoginCredentials(email),
+    ]);
+  } finally {
+    // 即使当前账号清理失败，也要让排队中的其他任务继续。
+    scheduleQueuedJobs();
+  }
 }
 
 function downloadTimestamp(date = new Date()) {

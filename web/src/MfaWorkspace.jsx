@@ -32,6 +32,8 @@ import {
   X,
 } from "lucide-react";
 
+import { credentialFailureText } from "./credential-failures.js";
+
 const POLL_INTERVAL_MS = 900;
 const MFA_LOGOUT_ALL_STORAGE_KEY = "chatgpt-onboarding.mfa-logout-all-v1";
 const MFA_LAST_BATCH_STORAGE_KEY = "chatgpt-onboarding.mfa-last-batch-v1";
@@ -89,6 +91,7 @@ export default function MfaWorkspace({
   const [expandedJobId, setExpandedJobId] = useState(null);
   const [dockAction, setDockAction] = useState("");
   const [error, setError] = useState("");
+  const [credentialFailure, setCredentialFailure] = useState("");
   const [batchTracker, setBatchTracker] = useState(readLastBatchTracker);
   const [batchTrackerAction, setBatchTrackerAction] = useState("");
   const [batchCopiedCount, setBatchCopiedCount] = useState(0);
@@ -382,6 +385,7 @@ export default function MfaWorkspace({
       setBatchError("");
       setBatchOpen(false);
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setBatchError(requestError.message);
     } finally {
@@ -448,6 +452,7 @@ export default function MfaWorkspace({
       onToast?.(`已启动 ${data.started} 个账号重设 2FA${logoutAllAfterReset ? "（完成后退出全设备）" : ""}${data.skipped ? `，跳过 ${data.skipped} 个` : ""}`);
       setSelectedIds(new Set());
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -468,6 +473,7 @@ export default function MfaWorkspace({
       onToast?.(`已启动 ${data.started} 个账号添加密码${data.skipped ? `，跳过 ${data.skipped} 个` : ""}`);
       setSelectedIds(new Set());
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -518,7 +524,7 @@ export default function MfaWorkspace({
     if (!window.confirm(`确定从 MFA 工作区删除选中的 ${selectedIds.size} 个账号吗？（不会影响「01 账号授权」中的数据）`)) return;
     setDockAction("delete");
     try {
-      await apiFetch(token, "/api/mfa/jobs/delete-batch", {
+      const data = await apiFetch(token, "/api/mfa/jobs/delete-batch", {
         method: "POST",
         body: JSON.stringify({ ids: [...selectedIds] }),
       });
@@ -527,6 +533,7 @@ export default function MfaWorkspace({
       setSelectedIds(new Set());
       onToast?.(`已从 MFA 工作区删除 ${count} 个账号`, "info");
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -560,6 +567,7 @@ export default function MfaWorkspace({
       }
       onToast?.(`已一键删除 ${data.deleted || 0} 个失败/无法登录的 MFA 账号`, "info");
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -702,6 +710,7 @@ export default function MfaWorkspace({
       });
       onToast?.(`已重试本批失败的 ${data.started} 个账号`, "info");
       setError("");
+      setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -726,6 +735,13 @@ export default function MfaWorkspace({
           <CircleAlert size={17} />
           <span>{error}</span>
           <button type="button" onClick={() => setError("")} title="关闭"><X size={15} /></button>
+        </div>
+      )}
+      {credentialFailure && (
+        <div className="global-error" role="alert">
+          <CircleAlert size={17} />
+          <span>{credentialFailure}</span>
+          <button type="button" onClick={() => setCredentialFailure("")} title="关闭"><X size={15} /></button>
         </div>
       )}
 

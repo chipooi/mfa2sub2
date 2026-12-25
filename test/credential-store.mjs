@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { createCredentialStore } from "../src/credential-store.mjs";
+import { createCredentialStore, settleAccounts } from "../src/credential-store.mjs";
 
 const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-credentials-"));
 
@@ -98,6 +98,37 @@ try {
     totpSecret: credentials.totpSecret,
     proxyUrl: "",
   });
+
+  // 命令不读输入就退出、或根本无法启动时，只应返回错误，不能让进程崩溃
+  const originalPowerShell = process.env.TOSUB2_POWERSHELL;
+  try {
+    for (const command of [process.execPath, path.join(tempRoot, "missing-command")]) {
+      process.env.TOSUB2_POWERSHELL = command;
+      const brokenStore = createCredentialStore({ platform: "win32", windowsRoot: path.join(tempRoot, "broken") });
+      await assert.rejects(
+        brokenStore.save(email, { ...credentials, password: "x".repeat(4_000_000) }),
+        (error) => error.status === 500 && error.credentialStore === true,
+      );
+    }
+  } finally {
+    if (originalPowerShell === undefined) delete process.env.TOSUB2_POWERSHELL;
+    else process.env.TOSUB2_POWERSHELL = originalPowerShell;
+  }
+
+  // 批量处理：凭据错误只记到对应账号，其他错误照常抛出，全部失败时整体报错
+  const credentialFailure = Object.assign(new Error("keychain unavailable"), { credentialStore: true });
+  const failures = [];
+  const accounts = [{ email: "a@example.com" }, { email: "b@example.com" }, { email: "c@example.com" }];
+  assert.deepEqual(await settleAccounts(accounts, failures, async (item) => {
+    if (item.email.startsWith("b")) throw credentialFailure;
+    return item.email;
+  }), ["a@example.com", "c@example.com"]);
+  assert.deepEqual(failures, [{ email: "b@example.com", error: "keychain unavailable" }]);
+  await assert.rejects(settleAccounts(accounts, [], async () => { throw credentialFailure; }), /keychain unavailable/);
+  await assert.rejects(settleAccounts(accounts, [], async (item) => {
+    if (item.email.startsWith("b")) throw new Error("other failure");
+    return item.email;
+  }), /other failure/);
 
   const unsupportedStore = createCredentialStore({ platform: "linux" });
   await assert.rejects(

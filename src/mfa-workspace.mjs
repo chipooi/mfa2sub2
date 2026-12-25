@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
+import { recordCredentialFailure, settleAccounts } from "./credential-store.mjs";
+
 const MAX_ACTIVE_MFA_JOBS = 20;
 const MAX_BATCH_MFA_JOBS = 500;
 const MAX_PROXY_RISK_RETRIES = 10;
@@ -465,8 +467,8 @@ export function createMfaWorkspace(deps) {
         proxyRiskRestarting: false,
         metadataWritePromise: null,
       };
-      mfaJobs.set(id, existing);
       await saveStoredCredentials(email, existing);
+      mfaJobs.set(id, existing);
       await saveMetadata(existing);
     } else {
       if (normalized.password) {
@@ -1099,8 +1101,11 @@ export function createMfaWorkspace(deps) {
     job.child?.kill("SIGTERM");
     job.child = null;
     mfaJobs.delete(job.id);
-    await deleteStoredCredentials(job.email);
-    await fs.rm(job.outputDir, { recursive: true, force: true }).catch(() => {});
+    try {
+      await deleteStoredCredentials(job.email);
+    } finally {
+      await fs.rm(job.outputDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   async function formatAccountLine(job) {
@@ -1453,7 +1458,8 @@ export function createMfaWorkspace(deps) {
         throw httpError(400, "不支持的批量 MFA 操作类型");
       }
       const logoutAll = body.logoutAll !== undefined ? Boolean(body.logoutAll) : action === "reset_2fa";
-      const results = await Promise.all(entries.map((entry) => withEmailLock(entry.email, () => createOrUpdateAccount(
+      const credentialFailures = [];
+      const results = await settleAccounts(entries, credentialFailures, (entry) => withEmailLock(entry.email, () => createOrUpdateAccount(
         entry.email,
         entry,
         {
@@ -1461,12 +1467,13 @@ export function createMfaWorkspace(deps) {
           action,
           logoutAll,
         },
-      ))));
+      )));
       sendJson(res, 201, {
         jobs: results.map((item) => publicJob(item.job)),
         created: results.filter((item) => item.created).length,
         updated: results.filter((item) => item.updated).length,
         started: results.filter((item) => item.started).length,
+        credentialFailures,
         action,
         logoutAll,
       });
@@ -1478,7 +1485,8 @@ export function createMfaWorkspace(deps) {
       const selected = resolveSelectedJobs(body.ids);
       const logoutAll = body.logoutAll !== undefined ? Boolean(body.logoutAll) : true;
       const hasProxyUpdate = Object.hasOwn(body, "proxyUrl");
-      const started = await Promise.all(selected.map((job) => withEmailLock(job.email, async () => {
+      const credentialFailures = [];
+      const eligible = await settleAccounts(selected, credentialFailures, (job) => withEmailLock(job.email, async () => {
         if (!canResetTotp(job)) return null;
         await startTotpOperation(job, {
           reset: true,
@@ -1486,13 +1494,13 @@ export function createMfaWorkspace(deps) {
           ...(hasProxyUpdate ? { proxyUrl: body.proxyUrl } : {}),
         });
         return job;
-      })));
-      const eligible = started.filter(Boolean);
+      }));
       if (!eligible.length) throw httpError(409, "选中的账号当前都在处理中，无法重设 2FA");
       sendJson(res, 200, {
         jobs: eligible.map(publicJob),
         started: eligible.length,
-        skipped: selected.length - eligible.length,
+        skipped: selected.length - eligible.length - credentialFailures.length,
+        credentialFailures,
         logoutAll,
       });
       return;
@@ -1503,7 +1511,8 @@ export function createMfaWorkspace(deps) {
       const selected = resolveSelectedJobs(body.ids);
       const logoutAll = Boolean(body.logoutAll);
       const hasProxyUpdate = Object.hasOwn(body, "proxyUrl");
-      const started = await Promise.all(selected.map((job) => withEmailLock(job.email, async () => {
+      const credentialFailures = [];
+      const eligible = await settleAccounts(selected, credentialFailures, (job) => withEmailLock(job.email, async () => {
         if (!canSetupTotp(job)) return null;
         await startTotpOperation(job, {
           reset: false,
@@ -1511,13 +1520,13 @@ export function createMfaWorkspace(deps) {
           ...(hasProxyUpdate ? { proxyUrl: body.proxyUrl } : {}),
         });
         return job;
-      })));
-      const eligible = started.filter(Boolean);
+      }));
       if (!eligible.length) throw httpError(409, "选中的账号都已启用 2FA 或正在运行，请使用“批量重设 2FA”");
       sendJson(res, 200, {
         jobs: eligible.map(publicJob),
         started: eligible.length,
-        skipped: selected.length - eligible.length,
+        skipped: selected.length - eligible.length - credentialFailures.length,
+        credentialFailures,
       });
       return;
     }
@@ -1526,17 +1535,18 @@ export function createMfaWorkspace(deps) {
       const body = await readJson(req);
       const selected = resolveSelectedJobs(body.ids);
       const hasProxyUpdate = Object.hasOwn(body, "proxyUrl");
-      const started = await Promise.all(selected.map((job) => withEmailLock(job.email, async () => {
+      const credentialFailures = [];
+      const eligible = await settleAccounts(selected, credentialFailures, (job) => withEmailLock(job.email, async () => {
         if (!canAddPassword(job)) return null;
         await startPasswordAddOperation(job, hasProxyUpdate ? { proxyUrl: body.proxyUrl } : {});
         return job;
-      })));
-      const eligible = started.filter(Boolean);
+      }));
       if (!eligible.length) throw httpError(409, "选中的账号当前都不能添加密码");
       sendJson(res, 200, {
         jobs: eligible.map(publicJob),
         started: eligible.length,
-        skipped: selected.length - eligible.length,
+        skipped: selected.length - eligible.length - credentialFailures.length,
+        credentialFailures,
       });
       return;
     }
@@ -1544,8 +1554,10 @@ export function createMfaWorkspace(deps) {
     if (req.method === "POST" && pathname === "/api/mfa/jobs/delete-batch") {
       const body = await readJson(req);
       const selected = resolveSelectedJobs(body.ids);
-      await Promise.all(selected.map((job) => withEmailLock(job.email, () => deleteJob(job))));
-      sendJson(res, 200, { deleted: selected.length });
+      const credentialFailures = [];
+      await Promise.all(selected.map((job) => withEmailLock(job.email, () => deleteJob(job))
+        .catch((error) => recordCredentialFailure(credentialFailures, job.email, error))));
+      sendJson(res, 200, { deleted: selected.length, credentialFailures });
       return;
     }
 
@@ -1560,15 +1572,17 @@ export function createMfaWorkspace(deps) {
         && matchesSearchTerm(job, search)
       ));
       const deletedIds = [];
+      const credentialFailures = [];
       for (const target of targets) {
         await withEmailLock(target.email, async () => {
           const current = mfaJobs.get(target.id);
           if (!current || !isFailedStatus(current.status)) return;
-          await deleteJob(current);
+          await deleteJob(current)
+            .catch((error) => recordCredentialFailure(credentialFailures, current.email, error));
           deletedIds.push(current.id);
         });
       }
-      sendJson(res, 200, { deleted: deletedIds.length, ids: deletedIds });
+      sendJson(res, 200, { deleted: deletedIds.length, ids: deletedIds, credentialFailures });
       return;
     }
 

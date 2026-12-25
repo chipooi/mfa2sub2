@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -151,6 +152,30 @@ try {
   const mfaStillIntact = await apiJson(token, "/api/mfa/jobs?page=1");
   assert.equal(mfaStillIntact.jobs.length, 1);
   assert.equal(mfaStillIntact.jobs[0].id, mfaOnlyId);
+
+  // 钥匙串出错只影响当前账号（用没有对应密钥的凭据文件模拟，仅 macOS）
+  if (process.platform === "darwin") {
+    const badId = crypto.createHash("sha256").update("mfa::mfa-keychain-bad@example.com").digest("hex");
+    await fs.mkdir(macCredentialRoot, { recursive: true });
+    await fs.writeFile(path.join(macCredentialRoot, `${badId}.enc`), "{}");
+    const partialImport = await apiJson(token, "/api/mfa/jobs/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        text: "mfa-keychain-bad@example.com----MfaPass000!\nmfa-keychain-ok@example.com----MfaPass000!",
+        action: "idle",
+      }),
+    });
+    assert.equal(partialImport.created, 1);
+    assert.deepEqual(partialImport.credentialFailures.map((item) => item.email), ["mfa-keychain-bad@example.com"]);
+    const afterPartialImport = await apiJson(token, "/api/mfa/jobs?page=1");
+    assert.equal(afterPartialImport.jobs.some((job) => job.email === "mfa-keychain-bad@example.com"), false, "凭据保存失败的账号不应留在列表里");
+    const cleanup = await apiJson(token, "/api/mfa/jobs/delete-batch", {
+      method: "POST",
+      body: JSON.stringify({ ids: partialImport.jobs.map((job) => job.id) }),
+    });
+    assert.deepEqual(cleanup.credentialFailures, []);
+    assert.equal(server.exitCode, null, "钥匙串出错后服务应继续运行");
+  }
 
   // Cross-page failed filter + one-click delete-failed test:
   // Create 2 failing accounts first, then 21 newer idle accounts so the 2 failed accounts sit on Page 2.
