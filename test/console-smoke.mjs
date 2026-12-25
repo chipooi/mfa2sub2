@@ -94,7 +94,10 @@ const sub2api = http.createServer(async (req, res) => {
       res.end(JSON.stringify(searchFailure === "malformed" ? { code: 0, data: { ok: true } } : { message: "account search unavailable" }));
       return;
     }
-    const items = remoteErrorAccounts.filter((account) => !status || account.status === status);
+    const isCoolingDown = (account) => account.status === "active" && Date.parse(account.temp_unschedulable_until || "") > Date.now();
+    const items = remoteErrorAccounts.filter((account) => (
+      !status || (status === "temp_unschedulable" ? isCoolingDown(account) : account.status === status)
+    ));
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       code: 0,
@@ -136,7 +139,9 @@ const sub2api = http.createServer(async (req, res) => {
     clearedRemoteAccountIds.add(accountId);
     clearRemoteCounts.set(accountId, (clearRemoteCounts.get(accountId) || 0) + 1);
     remoteErrorAccounts = remoteErrorAccounts.map((account) => (
-      Number(account.id) === accountId ? { ...account, status: "active", error_message: "" } : account
+      Number(account.id) === accountId
+        ? { ...account, status: "active", error_message: "", temp_unschedulable_until: null, temp_unschedulable_reason: "" }
+        : account
     ));
     if (failClearOnce.delete(accountId)) {
       res.writeHead(500, { "content-type": "application/json" });
@@ -1671,6 +1676,49 @@ try {
     existing_setting: "preserved",
     codex_fingerprint_mode: "device",
   });
+
+  // 401 冷却中的账号状态仍是 active，也要重新登录；其他原因的冷却不处理。
+  const coolingAccount = (id, reason, overrides = {}) => ({
+    id,
+    name: "oauth---password-mail@example.com",
+    platform: "openai",
+    type: "oauth",
+    status: "active",
+    schedulable: true,
+    temp_unschedulable_until: new Date(Date.now() + 5 * 60_000).toISOString(),
+    temp_unschedulable_reason: reason,
+    credentials: { email: "password-mail@example.com" },
+    extra: {},
+    group_ids: [7],
+    ...overrides,
+  });
+  const expiredTokenReason = "OAuth 401: Your authentication token has expired. Please try refreshing it.";
+  remoteErrorAccounts = [
+    coolingAccount(94, expiredTokenReason),
+    coolingAccount(95, "Authentication failed (401): invalid or expired credentials"),
+    coolingAccount(96, "Upstream overloaded (529)"),
+    coolingAccount(97, "OAuth 401: Your IP is not authorized to make this request."),
+    coolingAccount(98, expiredTokenReason, { schedulable: false }),
+    coolingAccount(99, expiredTokenReason, { group_ids: [8] }),
+  ];
+  const coolingCheckResponse = await fetch(`${baseUrl}/api/sub2api/monitor/check`, { method: "POST", headers });
+  const coolingCheckText = await coolingCheckResponse.text();
+  assert.equal(coolingCheckResponse.status, 200, coolingCheckText);
+  const coolingCheck = JSON.parse(coolingCheckText).result;
+  assert.deepEqual([coolingCheck.checked, coolingCheck.started, coolingCheck.outsideGroups], [3, 2, 1]);
+  const unauthorizedRepairedJob = await waitForJob(headers, monitorJob.id, (value) => (
+    value.status === "completed"
+    && value.attempt > repairedJob.attempt
+    && value.autoRepairLastSuccessAt !== repairedJob.autoRepairLastSuccessAt
+  ));
+  assert.equal(unauthorizedRepairedJob.autoRepairLastError, null);
+  assert.equal(unauthorizedRepairedJob.lastOperationType, "automatic_relogin", "401 应重新登录，而不是只刷新令牌");
+  for (const id of [94, 95]) {
+    assert.match(updatedRemoteAccounts.get(id).credentials.access_token, /^test-access-password-mail@example_com\./);
+    assert.equal(clearRemoteCounts.get(id), 1, "更新后应解除冷却");
+    assert.equal(scheduledRemoteAccounts.get(id), true);
+  }
+  for (const id of [96, 97, 98, 99]) assert.equal(updatedRemoteAccounts.has(id), false, `不应改动账号 #${id}`);
 
   const bannedCreateResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",

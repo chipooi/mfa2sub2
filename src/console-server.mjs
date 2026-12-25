@@ -3434,7 +3434,24 @@ async function getSub2ApiAccount(config, accountId) {
   }
 }
 
+// 令牌被上游拒绝（401）时，后端只会让账号临时停止调度，状态仍是 active，
+// 冷却结束后又会拿同一个失效令牌继续请求，因此要和 error 账号一起重新登录。
 async function listSub2ApiErrorAccounts(config) {
+  const errorAccounts = (await listSub2ApiAccountsByStatus(config, "error"))
+    .filter((account) => String(account.status || "error") === "error");
+  const coolingAccounts = await listSub2ApiAccountsByStatus(config, "temp_unschedulable");
+  return [...errorAccounts, ...coolingAccounts.filter(isSub2ApiUnauthorizedCooldown)];
+}
+
+function isSub2ApiUnauthorizedCooldown(account) {
+  const reason = String(account.temp_unschedulable_reason || "").trim();
+  return account.status === "active"
+    && account.schedulable !== false // 手动暂停的账号不处理，否则更新后会被重新启用
+    && /^(OAuth 401\b|Authentication failed \(401\))/i.test(reason)
+    && !/IP is not authorized/i.test(reason); // 出口 IP 被拒，重新登录无法解决
+}
+
+async function listSub2ApiAccountsByStatus(config, status) {
   const accounts = [];
   let page = 1;
   let pages = 1;
@@ -3443,12 +3460,12 @@ async function listSub2ApiErrorAccounts(config) {
       page: String(page),
       page_size: "100",
       platform: "openai",
-      status: "error",
+      status,
     });
     const payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
     const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
     const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
-    accounts.push(...items.filter((account) => account && String(account.platform || "openai") === "openai" && String(account.status || "error") === "error"));
+    accounts.push(...items.filter((account) => account && String(account.platform || "openai") === "openai"));
     const reportedPages = Number(data?.pages);
     pages = Number.isSafeInteger(reportedPages) && reportedPages > 0
       ? reportedPages
