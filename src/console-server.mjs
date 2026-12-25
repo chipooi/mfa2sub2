@@ -22,6 +22,7 @@ import {
   SUB2API_EXTRA_DEFAULTS,
   withSub2ApiExtraDefaults,
 } from "./sub2api-defaults.mjs";
+import { withAccessTokenExpiry } from "./token-expiry.mjs";
 import { DirectTlsProfileProbe, proxySupportsSessionRotation } from "./tls-transport.mjs";
 import { createMfaWorkspace, MFA_WORKSPACE_DIRNAME } from "./mfa-workspace.mjs";
 
@@ -2795,7 +2796,7 @@ async function downloadResult(res, job) {
     return;
   }
   const safeEmail = job.email.replace(/[^a-zA-Z0-9@._+-]/g, "_");
-  const data = await fs.readFile(job.outputPath);
+  const data = Buffer.from(`${JSON.stringify(await readSub2ApiExport(job), null, 2)}\n`);
   res.writeHead(200, {
     "content-type": "application/json; charset=utf-8",
     "content-disposition": `attachment; filename="${safeEmail}-sub2api-import-oauth-${downloadTimestamp()}.json"`,
@@ -2821,11 +2822,7 @@ async function downloadBatchResult(res, ids) {
   const accounts = [];
   const proxies = [];
   for (const job of downloadable) {
-    if (!(await fileExists(job.outputPath))) throw httpError(409, `${job.email} 的导入文件不存在`);
-    const data = JSON.parse(await fs.readFile(job.outputPath, "utf8"));
-    if (data.type !== "sub2api-data" || !Array.isArray(data.accounts)) {
-      throw httpError(409, `${job.email} 的导入文件格式不正确`);
-    }
+    const data = await readSub2ApiExport(job);
     accounts.push(...data.accounts);
     if (Array.isArray(data.proxies)) proxies.push(...data.proxies);
   }
@@ -2847,15 +2844,24 @@ async function downloadBatchResult(res, ids) {
   res.end(payload);
 }
 
+// 旧版本生成的导入文件没有令牌过期时间，读取时补上。
+async function readSub2ApiExport(job) {
+  if (!(await fileExists(job.outputPath))) throw httpError(409, `${job.email} 的导入文件不存在`);
+  const data = JSON.parse(await fs.readFile(job.outputPath, "utf8"));
+  if (data.type !== "sub2api-data" || !Array.isArray(data.accounts)) {
+    throw httpError(409, `${job.email} 的导入文件格式不正确`);
+  }
+  data.accounts = data.accounts.map((account) => (
+    account?.credentials ? { ...account, credentials: withAccessTokenExpiry(account.credentials) } : account
+  ));
+  return data;
+}
+
 async function buildSub2ApiUploadPayload(downloadable) {
   const accounts = [];
   const proxies = [];
   for (const job of downloadable) {
-    if (!(await fileExists(job.outputPath))) throw httpError(409, `${job.email} 的导入文件不存在`);
-    const data = JSON.parse(await fs.readFile(job.outputPath, "utf8"));
-    if (data.type !== "sub2api-data" || !Array.isArray(data.accounts)) {
-      throw httpError(409, `${job.email} 的导入文件格式不正确`);
-    }
+    const data = await readSub2ApiExport(job);
     accounts.push(...data.accounts);
     if (Array.isArray(data.proxies)) proxies.push(...data.proxies);
   }
@@ -3574,10 +3580,11 @@ async function updateRemoteSub2ApiAccounts(job, remoteAccounts, config, options 
   for (const remoteAccount of remoteAccounts) {
     const accountId = Number(remoteAccount?.id);
     if (!Number.isSafeInteger(accountId) || accountId <= 0) continue;
-    const credentials = sanitizeLocalSub2ApiCredentials({
-      ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
-      ...localAccount.credentials,
-    });
+    // 远程的过期时间属于旧令牌，不能和新令牌混用。
+    const { expires_at: _expiresAt, ...remoteCredentials } = remoteAccount.credentials && typeof remoteAccount.credentials === "object"
+      ? remoteAccount.credentials
+      : {};
+    const credentials = sanitizeLocalSub2ApiCredentials({ ...remoteCredentials, ...localAccount.credentials });
     if (options.applyUploadSettings) applySub2ApiModelWhitelist(credentials, config);
     const extra = {
       ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),

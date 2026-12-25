@@ -27,6 +27,8 @@ let mockSub2ApiFailProxies = false;
 let mockSub2ApiPaginatedGroupsOnly = false;
 const updatedRemoteAccounts = new Map();
 const defaultModelMapping = Object.fromEntries(SUB2API_DEFAULT_MODELS.map((model) => [model, model]));
+// 对应 mock-protocol-login.mjs 里 access_token 的 exp。
+const mockTokenExpiresAt = "2030-01-02T03:04:05Z";
 const clearedRemoteAccountIds = new Set();
 const scheduledRemoteAccounts = new Map();
 const clearRemoteCounts = new Map();
@@ -302,6 +304,7 @@ try {
   const refreshedResponse = await fetch(`${baseUrl}/api/jobs/${jobId}/download`, { headers });
   const refreshed = await refreshedResponse.json();
   assert.match(refreshed.accounts?.[0]?.credentials?.access_token || "", /^refreshed-access-/);
+  assert.equal(refreshed.accounts[0].credentials.expires_at, mockTokenExpiresAt, "下载旧导入文件时应补上令牌过期时间");
 
   const profileResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -873,7 +876,7 @@ try {
     status: "active",
     group_ids: [7],
     concurrency: 44,
-    credentials: { email: "account-profile@example.com", access_token: "old-token" },
+    credentials: { email: "account-profile@example.com", access_token: "old-token", expires_at: "2020-01-01T00:00:00Z" },
     extra: { email: "account-profile@example.com", codex_7d_used_percent: 12 },
   };
   remoteErrorAccounts = [existingManualAccount];
@@ -886,9 +889,11 @@ try {
   assert.equal(uploadedAccounts.length, 1, "手动上传不应重复新建已有账号");
   assert.notEqual(uploadedAccounts[0].credentials.email, "account-profile@example.com");
   assert.equal(uploadedAccounts[0].concurrency, 50);
+  assert.equal(uploadedAccounts[0].credentials.expires_at, mockTokenExpiresAt, "新建账号时应带上令牌过期时间");
   const manuallyUpdated = updatedRemoteAccounts.get(902);
   assert.ok(manuallyUpdated, "手动上传应更新已有账号");
   assert.notEqual(manuallyUpdated.credentials.access_token, "old-token");
+  assert.equal(manuallyUpdated.credentials.expires_at, mockTokenExpiresAt, "更新已有账号时应换成新令牌的过期时间");
   assert.equal(Object.hasOwn(manuallyUpdated, "concurrency"), false, "手动上传更新已有账号时不应改动并发数");
   assert.equal(Object.hasOwn(manuallyUpdated, "group_ids"), false, "手动上传更新已有账号时不应改动分组");
   assert.equal(manuallyUpdated.extra.codex_7d_used_percent, 12);
@@ -1660,7 +1665,7 @@ try {
   assert.equal(repairedJob.attempt, firstRepair.attempt, "retrying the remote update must not repeat account login");
   assert.equal(clearRemoteCounts.get(91), 2);
   assert.equal(scheduledRemoteAccounts.get(91), true);
-  assert.match(updatedRemoteAccounts.get(91).credentials.access_token, /^test-access-password-mail@example\.com$/);
+  assert.match(updatedRemoteAccounts.get(91).credentials.access_token, /^test-access-password-mail@example_com\./);
   assert.deepEqual(updatedRemoteAccounts.get(91).credentials.model_mapping, { "gpt-5": "gpt-5" });
   assert.deepEqual(updatedRemoteAccounts.get(91).extra, {
     existing_setting: "preserved",

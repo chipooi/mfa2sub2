@@ -241,7 +241,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "POST" && url.pathname === "/oauth/token") {
     return sendJson(res, 200, {
-      access_token: "mock-access-token",
+      access_token: `mock-access-token.${Buffer.from('{"exp":1893553445}').toString("base64url")}.signature`,
       refresh_token: "mock-refresh-token",
       id_token: `e30.${idTokenPayload}.signature`,
     });

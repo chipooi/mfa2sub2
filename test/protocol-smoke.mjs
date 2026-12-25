@@ -158,6 +158,8 @@ try {
     privacy_mode: "training_set_failed",
   });
   delete legacyExport.accounts[0].extra.openai_request_timezone;
+  assert.equal(legacyExport.accounts[0].credentials.expires_at, "2030-01-02T03:04:05Z", "登录后应写入 access_token 的过期时间");
+  legacyExport.accounts[0].credentials.expires_at = "2020-01-01T00:00:00Z";
   await fs.writeFile(outputPath, JSON.stringify(legacyExport));
 
   const refresh = await runNode([
@@ -175,6 +177,7 @@ try {
   const refreshedExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(refreshedExport.type, "sub2api-data");
   assert.equal(refreshedExport.accounts?.[0]?.credentials?.refresh_token, "mock-refresh-token");
+  assert.equal(refreshedExport.accounts[0].credentials.expires_at, "2030-01-02T03:04:05Z", "刷新授权后应换成新令牌的过期时间");
   assertSub2ApiDefaults(refreshedExport.accounts[0]);
 
   const riskOutputPath = path.join(tempRoot, "risk-sub2api.json");

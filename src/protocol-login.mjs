@@ -5,6 +5,7 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { SUB2API_ACCOUNT_DEFAULTS, withSub2ApiExtraDefaults } from "./sub2api-defaults.mjs";
+import { withAccessTokenExpiry } from "./token-expiry.mjs";
 import {
   browserIdentityForTlsProfile,
   shouldUseTlsTransport,
@@ -1941,7 +1942,7 @@ async function buildSub2apiOauthExport({
     name: accountName || buildAccountName(email),
     platform: "openai",
     type: "oauth",
-    credentials: {
+    credentials: withAccessTokenExpiry({
       access_token: tokenSet.access_token,
       auth_mode: "oauth",
       chatgpt_account_id: chatgptAccountId,
@@ -1951,7 +1952,7 @@ async function buildSub2apiOauthExport({
       id_token: tokenSet.id_token,
       ...(planType ? { plan_type: planType } : {}),
       refresh_token: tokenSet.refresh_token,
-    },
+    }, tokenSet.expires_in),
     extra: withSub2ApiExtraDefaults({
       account_id: chatgptAccountId,
       chatgpt_account_id: chatgptAccountId,
@@ -2100,6 +2101,10 @@ async function refreshSub2apiOauthExport({ authBase, sourcePath, targetPath, fal
       // Keep the existing account metadata if the provider omits or changes the ID token format.
     }
   }
+
+  // 旧的过期时间属于已被替换的令牌，不能沿用。
+  delete credentials.expires_at;
+  account.credentials = withAccessTokenExpiry(credentials, tokenSet.expires_in);
 
   data.type = "sub2api-data";
   data.version = 1;

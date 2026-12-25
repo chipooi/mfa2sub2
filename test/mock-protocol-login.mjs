@@ -337,7 +337,8 @@ async function writeCompleted(outputPath, email, tokenPrefix = "test", options =
     platform: "openai",
     type: "oauth",
     credentials: {
-      access_token: `${tokenPrefix}-access-${email}`,
+      // 与真实令牌一样自带过期时间；不写 expires_at，相当于旧版本生成的文件。
+      access_token: `${tokenPrefix}-access-${email.replaceAll(".", "_")}.${Buffer.from('{"exp":1893553445}').toString("base64url")}.signature`,
       chatgpt_account_id: `test-account-${email}`,
       email,
       id_token: `${tokenPrefix}-id-${email}`,
