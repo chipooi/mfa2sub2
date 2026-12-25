@@ -30,6 +30,7 @@ const DEFAULT_PORT = 4399;
 const MAX_ACTIVE_JOBS = 20;
 const DEFAULT_TLS_PROFILE = "chrome146";
 const MAX_BATCH_JOBS = 500;
+const SUB2API_SYNC_CONCURRENCY = 5;
 const MAX_PROXY_RISK_RETRIES = 10;
 const MAX_PROXY_CONNECTION_FAILURES = 20;
 const PROXY_CONNECTION_RETRY_BASE_MS = Math.max(1, Number(process.env.PROXY_CONNECTION_RETRY_BASE_MS || 1_000));
@@ -696,11 +697,14 @@ async function handleApi(req, res, requestUrl) {
       );
     }
 
-    const result = await uploadJobsToSub2Api(uploadable, config);
+    const { created, updated, failed, result } = await syncJobsToSub2Api(uploadable, config);
 
     sendJson(res, 200, {
       selected: selected.length,
-      uploaded: uploadable.length,
+      uploaded: created + updated,
+      created,
+      updated,
+      failed,
       skipped: selected.length - downloadable.length,
       skippedFree: freeJobs.length,
       reloginStarted,
@@ -3499,6 +3503,9 @@ async function findSub2ApiAccountsByEmail(config, email) {
     });
     const payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
     const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+    if (!Array.isArray(data) && !(data && typeof data === "object" && "items" in data)) {
+      throw httpError(502, "Sub2API 返回的账号列表格式不正确");
+    }
     const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
     for (const account of items) {
       const accountId = Number(account?.id);
@@ -3515,6 +3522,15 @@ async function findSub2ApiAccountsByEmail(config, email) {
     page += 1;
   } while (page <= pages && page <= 10);
   return matches;
+}
+
+// 查询失败时直接报错，不能当作“没有已有账号”，否则会重复新建。
+async function findExistingSub2ApiAccounts(config, email) {
+  try {
+    return await findSub2ApiAccountsByEmail(config, email);
+  } catch (error) {
+    throw httpError(502, `查询 Sub2API 已有账号失败，未新建账号：${String(error?.message || error).slice(0, 400)}`);
+  }
 }
 
 function configuredSub2ApiAccountFields(config) {
@@ -4141,6 +4157,66 @@ async function uploadJobsToSub2Api(downloadable, config) {
     : response;
 }
 
+// 手动上传：已有同邮箱账号时更新，没有时新建，查询或更新失败的不新建。
+async function syncJobsToSub2Api(uploadable, config) {
+  const pending = [...uploadable];
+  const missing = new Set();
+  const failures = [];
+  let firstError = null;
+  let created = 0;
+  let updated = 0;
+  const recordFailure = (job, error) => {
+    firstError ||= error;
+    failures.push({ name: job.email, success: false, error: String(error?.message || error).slice(0, 500) });
+  };
+  const worker = async () => {
+    for (let job = pending.shift(); job; job = pending.shift()) {
+      try {
+        const existingAccounts = await findExistingSub2ApiAccounts(config, job.email);
+        if (existingAccounts.length === 0) {
+          missing.add(job);
+          continue;
+        }
+        const updatedCount = await updateRemoteSub2ApiAccounts(job, existingAccounts, config, { applyUploadSettings: true });
+        updated += 1;
+        appendJobLog(job, `[upload] 已更新 Sub2API 中的 ${updatedCount} 条已有账号记录（保留原有分组、并发数与用量）。\n`);
+        touch(job);
+      } catch (error) {
+        recordFailure(job, error);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(SUB2API_SYNC_CONCURRENCY, uploadable.length) }, worker));
+
+  // 按原顺序新建，保证代理池仍按选中顺序分配。
+  const newJobs = uploadable.filter((job) => missing.has(job));
+  let createResult = null;
+  let createFailed = 0;
+  if (newJobs.length > 0) {
+    try {
+      createResult = await uploadJobsToSub2Api(newJobs, config);
+      createFailed = Number(createResult?.account_failed ?? createResult?.failed ?? 0);
+      created = Number(createResult?.account_created ?? createResult?.success ?? newJobs.length - createFailed);
+    } catch (error) {
+      for (const job of newJobs) recordFailure(job, error);
+    }
+  }
+  if (created + updated === 0 && !createResult && firstError) throw firstError;
+
+  const failed = createFailed + failures.length;
+  return {
+    created,
+    updated,
+    failed,
+    result: {
+      ...(createResult && typeof createResult === "object" ? createResult : {}),
+      success: created + updated,
+      failed,
+      results: [...failures, ...(Array.isArray(createResult?.results) ? createResult.results : [])],
+    },
+  };
+}
+
 function resolveOptionalSub2ApiUploadConfig(rawConfig) {
   if (!rawConfig || typeof rawConfig !== "object") return null;
   if (!String(rawConfig.baseUrl || "").trim() || !String(rawConfig.adminApiKey || "").trim()) return null;
@@ -4231,7 +4307,7 @@ async function finishSub2ApiAutoUpload(job) {
   job.prompt = "授权完成，正在自动上传到 Sub2API";
   touch(job);
   try {
-    const existingRemoteAccounts = await findSub2ApiAccountsByEmail(config, job.email).catch(() => []);
+    const existingRemoteAccounts = await findExistingSub2ApiAccounts(config, job.email);
     if (existingRemoteAccounts.length > 0) {
       const updatedCount = await updateRemoteSub2ApiAccounts(job, existingRemoteAccounts, config, {
         applyUploadSettings: true,

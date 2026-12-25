@@ -18,6 +18,7 @@ const sub2apiUrl = `http://127.0.0.1:${sub2apiPort}`;
 let uploadedAccounts = [];
 const uploadedAccountsByEmail = new Map();
 let remoteErrorAccounts = [];
+const accountSearchFailures = new Map();
 let mockSub2ApiProxies = [
   { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" },
 ];
@@ -84,6 +85,12 @@ const sub2api = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url?.startsWith("/api/v1/admin/accounts?")) {
     const requestUrl = new URL(req.url, sub2apiUrl);
     const status = requestUrl.searchParams.get("status");
+    const searchFailure = accountSearchFailures.get(requestUrl.searchParams.get("search"));
+    if (searchFailure) {
+      res.writeHead(searchFailure === "malformed" ? 200 : 500, { "content-type": "application/json" });
+      res.end(JSON.stringify(searchFailure === "malformed" ? { code: 0, data: { ok: true } } : { message: "account search unavailable" }));
+      return;
+    }
     const items = remoteErrorAccounts.filter((account) => !status || account.status === status);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
@@ -845,6 +852,69 @@ try {
   });
   assert.equal(invalidFingerprintUploadResponse.status, 400, await invalidFingerprintUploadResponse.text());
 
+  // 手动上传：已有同邮箱账号时更新，没有时新建，查询失败时不新建
+  const manualSyncUpload = async (ids) => {
+    uploadedAccounts = [];
+    updatedRemoteAccounts.clear();
+    const response = await fetch(`${baseUrl}/api/sub2api/upload`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        ids,
+        config: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["8"], concurrency: "50" },
+      }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const existingManualAccount = {
+    id: 902,
+    platform: "openai",
+    status: "active",
+    group_ids: [7],
+    concurrency: 44,
+    credentials: { email: "account-profile@example.com", access_token: "old-token" },
+    extra: { email: "account-profile@example.com", codex_7d_used_percent: 12 },
+  };
+  remoteErrorAccounts = [existingManualAccount];
+  const mixedManualUpload = await manualSyncUpload([profileJob.id, jobId]);
+  assert.equal(mixedManualUpload.status, 200, JSON.stringify(mixedManualUpload.body));
+  assert.deepEqual(
+    [mixedManualUpload.body.uploaded, mixedManualUpload.body.created, mixedManualUpload.body.updated, mixedManualUpload.body.failed],
+    [2, 1, 1, 0],
+  );
+  assert.equal(uploadedAccounts.length, 1, "手动上传不应重复新建已有账号");
+  assert.notEqual(uploadedAccounts[0].credentials.email, "account-profile@example.com");
+  assert.equal(uploadedAccounts[0].concurrency, 50);
+  const manuallyUpdated = updatedRemoteAccounts.get(902);
+  assert.ok(manuallyUpdated, "手动上传应更新已有账号");
+  assert.notEqual(manuallyUpdated.credentials.access_token, "old-token");
+  assert.equal(Object.hasOwn(manuallyUpdated, "concurrency"), false, "手动上传更新已有账号时不应改动并发数");
+  assert.equal(Object.hasOwn(manuallyUpdated, "group_ids"), false, "手动上传更新已有账号时不应改动分组");
+  assert.equal(manuallyUpdated.extra.codex_7d_used_percent, 12);
+  assert.deepEqual(manuallyUpdated.credentials.model_mapping, defaultModelMapping);
+
+  accountSearchFailures.set("account-profile@example.com", "error");
+  const partlyFailedUpload = await manualSyncUpload([profileJob.id, jobId]);
+  assert.equal(partlyFailedUpload.status, 200, JSON.stringify(partlyFailedUpload.body));
+  assert.deepEqual(
+    [partlyFailedUpload.body.uploaded, partlyFailedUpload.body.created, partlyFailedUpload.body.updated, partlyFailedUpload.body.failed],
+    [1, 1, 0, 1],
+  );
+  assert.match(partlyFailedUpload.body.result.results[0].error, /查询 Sub2API 已有账号失败，未新建账号/);
+  assert.equal(uploadedAccounts.length, 1, "查询失败的账号不应新建，其余账号照常上传");
+  for (const failure of ["error", "malformed"]) {
+    accountSearchFailures.set("account-profile@example.com", failure);
+    const failedUpload = await manualSyncUpload([profileJob.id]);
+    assert.equal(failedUpload.status, 502, JSON.stringify(failedUpload.body));
+    assert.match(failedUpload.body.error, /查询 Sub2API 已有账号失败，未新建账号/);
+    assert.equal(uploadedAccounts.length + updatedRemoteAccounts.size, 0, "查询失败时不应新建或更新账号");
+  }
+  accountSearchFailures.clear();
+  remoteErrorAccounts = [];
+  updatedRemoteAccounts.clear();
+  clearedRemoteAccountIds.clear();
+  scheduledRemoteAccounts.clear();
+
   uploadedAccounts = [];
   const autoUploadBatchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
     method: "POST",
@@ -945,6 +1015,27 @@ try {
   assert.equal(autoUpdatedRemote.extra.codex_fingerprint_mode, "session", "设置里填写的值应优先于默认值");
   assert.equal(clearedRemoteAccountIds.has(901), true);
   assert.equal(scheduledRemoteAccounts.get(901), true);
+
+  updatedRemoteAccounts.clear();
+  accountSearchFailures.set("auto-upload-new@example.com", "error");
+  const searchFailedReloginResponse = await fetch(`${baseUrl}/api/jobs/${autoUploadNewJob.id}/relogin`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      autoUploadSub2Api: true,
+      sub2apiConfig: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"] },
+    }),
+  });
+  assert.equal(searchFailedReloginResponse.status, 200, await searchFailedReloginResponse.text());
+  const searchFailedJob = await waitForJob(
+    headers,
+    autoUploadNewJob.id,
+    (value) => value.status === "completed" && value.attempt >= 3 && value.autoUploadStatus === "failed",
+  );
+  assert.match(searchFailedJob.autoUploadError, /查询 Sub2API 已有账号失败，未新建账号/);
+  assert.equal(uploadedAccounts.length, 0, "自动上传查询已有账号失败时不应新建");
+  assert.equal(updatedRemoteAccounts.size, 0);
+  accountSearchFailures.clear();
   remoteErrorAccounts = [];
   updatedRemoteAccounts.clear();
   clearedRemoteAccountIds.clear();

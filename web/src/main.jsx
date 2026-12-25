@@ -426,10 +426,8 @@ function App() {
       })
         .then((data) => {
           const result = data.result || {};
-          const created = Number(result.account_created ?? result.success ?? data.uploaded ?? 1);
-          const failed = Number(result.account_failed ?? result.failed ?? 0);
-          if (failed > 0 && created === 0) {
-            throw new Error(String(result?.results?.[0]?.error || result?.error || "Sub2API 返回上传失败"));
+          if (Number(data.failed || 0) > 0 && Number(data.uploaded || 0) === 0) {
+            throw new Error(sub2ApiUploadError(result) || "Sub2API 返回上传失败");
           }
           setClientAutoUploadMap((current) => ({
             ...current,
@@ -826,17 +824,21 @@ function App() {
         body: JSON.stringify({ ids, config: sub2apiSettings }),
       });
       const result = data.result || {};
-      const created = result.account_created ?? result.success ?? data.uploaded;
-      const failed = result.account_failed ?? result.failed ?? 0;
+      const uploaded = Number(data.uploaded || 0);
+      const updated = Number(data.updated || 0);
+      const failed = Number(data.failed || 0);
+      const failureReason = failed ? sub2ApiUploadError(result) : "";
       const parts = [];
-      if (created || !data.skippedFree) parts.push(`已上传 ${created} 条`);
-      if (failed) parts.push(`失败 ${failed} 条`);
+      if (uploaded || !data.skippedFree) {
+        parts.push(`已上传 ${uploaded} 条${updated ? `（新建 ${uploaded - updated}，更新已有 ${updated}）` : ""}`);
+      }
+      if (failed) parts.push(`失败 ${failed} 条${failureReason ? `（${failureReason}）` : ""}`);
       if (data.skippedFree) {
         parts.push(`跳过 ${data.skippedFree} 条 free 账号${data.reloginStarted ? `（已触发重登 ${data.reloginStarted} 条）` : ""}`);
       }
       if (data.skipped) parts.push(`跳过未完成 ${data.skipped} 条`);
       const poolPrefix = sub2apiProfiles.length > 1 ? `「${activeSub2ApiProfile.name}」` : "";
-      pushToast(`${poolPrefix}${parts.join("，")}`, data.skippedFree && !created ? "info" : "success");
+      pushToast(`${poolPrefix}${parts.join("，")}`, failed ? "error" : data.skippedFree && !uploaded ? "info" : "success");
       setSelectedJobIds(new Set());
       setError("");
     } catch (requestError) {
@@ -3069,6 +3071,11 @@ function readSub2ApiSettings(value) {
     if (stored && typeof stored === "object") return normalizeSub2ApiSettings(stored);
   } catch {}
   return normalizeSub2ApiSettings({});
+}
+
+function sub2ApiUploadError(result) {
+  const failure = Array.isArray(result?.results) ? result.results.find((item) => item?.error) : null;
+  return String(failure?.error || result?.error || "");
 }
 
 function createSub2ApiProfileId() {
