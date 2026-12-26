@@ -296,6 +296,15 @@ try {
     return;
   }
 
+  if (args.email?.startsWith("quality-")) {
+    const claims = Buffer.from(JSON.stringify({ email: args.email, exp: 1893553445 })).toString("base64url");
+    await writeCompleted(args.sub2apiOut, args.email, "quality", {
+      accessToken: `eyJhbGciOiJub25lIn0.${claims}.signature`,
+      planType: "self_serve_business_prolite",
+    });
+    return;
+  }
+
   if (args.email?.startsWith("login-pool-")) {
     const rawProxy = process.env.CHATGPT_PROXY_URL || "";
     if (!rawProxy) {
@@ -361,7 +370,7 @@ async function writeCompleted(outputPath, email, tokenPrefix = "test", options =
     type: "oauth",
     credentials: {
       // 与真实令牌一样自带过期时间；不写 expires_at，相当于旧版本生成的文件。
-      access_token: `${tokenPrefix}-access-${email.replaceAll(".", "_")}.${Buffer.from('{"exp":1893553445}').toString("base64url")}.signature`,
+      access_token: options.accessToken || `${tokenPrefix}-access-${email.replaceAll(".", "_")}.${Buffer.from('{"exp":1893553445}').toString("base64url")}.signature`,
       chatgpt_account_id: `test-account-${email}`,
       email,
       id_token: `${tokenPrefix}-id-${email}`,

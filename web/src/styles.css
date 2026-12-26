@@ -834,6 +834,9 @@ button { letter-spacing: 0; }
 .ghost-chip-btn {
   height: 34px;
   padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);

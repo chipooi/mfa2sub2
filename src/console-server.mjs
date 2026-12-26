@@ -15,6 +15,7 @@ import {
   filterMailboxOtpCandidatesByRequestTime,
   validateMailApiUrl,
 } from "./mail-otp.mjs";
+import { createQualityChecker } from "./quality-check.mjs";
 import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers.mjs";
 import {
   SUB2API_ACCOUNT_DEFAULTS,
@@ -60,6 +61,8 @@ const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COO
 // 只用于首次登录：结果是 free 时最多再自动重登几次。
 const MAX_FIRST_LOGIN_FREE_RETRIES = 3;
 const MANUAL_EMAIL_OTP_REASON = "邮箱验证码由用户手动输入";
+const LOGIN_COMPLETED_PROMPT = "授权完成，可以下载导入文件";
+const DEGRADED_UPLOAD_SKIPPED = "账号降智，未自动上传 Sub2API";
 const MAIL_POLL_INTERVAL_MS = 2_500;
 const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
 const MAX_MAIL_REQUEST_BODY_BYTES = 64 * 1024;
@@ -139,6 +142,7 @@ const sub2ApiAutoUploadPromises = new Set();
 const sub2ApiRateLimitedUntil = new Map();
 let sub2ApiSyncQueue = Promise.resolve();
 let autoUploadTimer = null;
+const qualityChecker = createQualityChecker({ baseUrl: process.env.CHATGPT_BASE || undefined });
 const directTlsProfileProbe = new DirectTlsProfileProbe({
   explicitProfile: process.env.TOSUB2_TLS_PROFILE,
   validationUrl: `${String(process.env.CHATGPT_BASE || "https://chatgpt.com").replace(/\/$/, "")}/`,
@@ -287,6 +291,7 @@ async function handleApi(req, res, requestUrl) {
         mfaIsolatedWorkspace: true,
         passwordAdd: true,
         forceRelogin: true,
+        qualityCheck: true,
       },
     });
     return;
@@ -570,6 +575,17 @@ async function handleApi(req, res, requestUrl) {
       proxyPoolCount: poolRefresh.count,
       proxyPoolLoginEnabled: loginAssignments.some((item) => Boolean(item?.proxyUrl)),
     });
+    return;
+  }
+
+  if (req.method === "POST" && requestUrl.pathname === "/api/jobs/quality-check") {
+    const body = await readJson(req);
+    const selected = Array.isArray(body.ids) ? resolveSelectedJobs(body.ids) : listUniqueJobs().filter(createAuthJobFilter(body));
+    const targets = selected.filter(canCheckQuality);
+    if (!targets.length) throw httpError(409, "没有可以测试的账号：free 和未登录完成的账号不需要测试");
+    for (const job of targets) void checkJobQuality(job);
+    const free = selected.filter((job) => isFreePlanType(job.planType)).length;
+    sendJson(res, 200, { started: targets.length, skippedFree: free, skipped: selected.length - targets.length - free });
     return;
   }
 
@@ -900,6 +916,21 @@ function isHealthyAuthJob(job) {
     && !job.autoRepairBlocked;
 }
 
+// 智商标记只对登录完成的付费账号有意义。
+function canCheckQuality(job) {
+  return job.status === "completed" && Boolean(job.resultSaved) && !isFreePlanType(job.planType);
+}
+
+function jobQuality(job) {
+  if (!canCheckQuality(job)) return null;
+  return job.qualityStatus || "untested";
+}
+
+// 决定能否自动上传；与列表标记不同，设置 2FA 等操作进行中时也有效。
+function isDegradedJob(job) {
+  return job.qualityStatus === "degraded" && !isFreePlanType(job.planType);
+}
+
 function isDeletableFailedAuthJob(job) {
   if (isActive(job.status)) return false;
   return ["failed", "canceled", "reauth_required"].includes(job.status) || Boolean(job.autoRepairBlocked);
@@ -907,7 +938,7 @@ function isDeletableFailedAuthJob(job) {
 
 function normalizeAuthStatusFilter(value) {
   const raw = String(value || "all").trim().toLowerCase();
-  return ["all", "running", "attention", "completed", "healthy", "failed"].includes(raw) ? raw : "all";
+  return ["all", "running", "attention", "completed", "healthy", "failed", "full", "degraded", "untested"].includes(raw) ? raw : "all";
 }
 
 function matchesAuthStatusFilter(job, statusFilter) {
@@ -916,12 +947,23 @@ function matchesAuthStatusFilter(job, statusFilter) {
   if (statusFilter === "completed") return job.status === "completed";
   if (statusFilter === "healthy") return isHealthyAuthJob(job);
   if (statusFilter === "failed") return isAuthFailedFilterJob(job);
+  if (["full", "degraded", "untested"].includes(statusFilter)) return jobQuality(job) === statusFilter;
   return true;
 }
 
 function matchesAuthSearch(job, search) {
   if (!search) return true;
   return job.email.toLowerCase().includes(search) || job.id.toLowerCase().includes(search);
+}
+
+// 与列表使用相同的精确筛选、搜索和状态条件。
+function createAuthJobFilter(options = {}) {
+  const emails = Array.isArray(options.emails) && options.emails.length ? new Set(normalizeEmailFilter(options.emails)) : null;
+  const statusFilter = normalizeAuthStatusFilter(options.statusFilter);
+  const search = String(options.search || "").trim().toLowerCase();
+  return (job) => (!emails || emails.has(job.email.toLowerCase()))
+    && matchesAuthSearch(job, search)
+    && matchesAuthStatusFilter(job, statusFilter);
 }
 
 async function sendJobsPage(res, requestedPage, options = {}) {
@@ -943,6 +985,9 @@ async function sendJobsPage(res, requestedPage, options = {}) {
     completed: baseJobs.filter((job) => job.status === "completed").length,
     healthy: baseJobs.filter(isHealthyAuthJob).length,
     failed: baseJobs.filter(isAuthFailedFilterJob).length,
+    full: baseJobs.filter((job) => jobQuality(job) === "full").length,
+    degraded: baseJobs.filter((job) => jobQuality(job) === "degraded").length,
+    untested: baseJobs.filter((job) => jobQuality(job) === "untested").length,
     deletableFailed: baseJobs.filter(isDeletableFailedAuthJob).length,
   };
   const visibleJobs = statusFilter === "all"
@@ -970,6 +1015,7 @@ async function sendJobsPage(res, requestedPage, options = {}) {
       completed: allJobs.filter((job) => job.status === "completed").length,
       failed: allJobs.filter(isAuthFailedFilterJob).length,
       deletableFailed: allJobs.filter(isDeletableFailedAuthJob).length,
+      qualityChecking: allJobs.filter((job) => job.qualityCheck).length,
     },
   });
 }
@@ -1087,6 +1133,7 @@ async function startJob(email, credentials = {}, proxyUrl = null, options = {}) 
     autoUploadError: null,
     autoUploadedAt: null,
     planType: null,
+    ...restoredQualityState(),
     freePlanRetriesLeft: MAX_FIRST_LOGIN_FREE_RETRIES,
     ...newSmsState(),
   };
@@ -1310,12 +1357,14 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
 
     job.loginCheckpointAvailable = false;
     job.status = "completed";
-    job.prompt = "授权完成，可以下载导入文件";
+    job.prompt = LOGIN_COMPLETED_PROMPT;
     job.completedAt = nowIso;
     touch(job);
     await saveJobMetadata(job);
-    const repaired = await finishSub2ApiAutoRepairSuccess(job);
-    if (!repaired) await queueSub2ApiAutoUpload(job);
+    // 测试要等网络，不能占着账号锁，否则会卡住巡检和用户操作。
+    void uploadAfterQualityCheck(job).catch((error) => {
+      console.error(`[quality] ${job.email} 登录后处理出错：${String(error?.message || error)}`);
+    });
     scheduleQueuedJobs();
     return;
   }
@@ -3250,6 +3299,7 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
       ineligible: 0,
       blocked: 0,
       freePlan: 0,
+      degraded: 0,
       busy: 0,
       cooldown: 0,
       outsideGroups: 0,
@@ -3305,6 +3355,11 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
               // free 账号重登也不会变回付费，巡检不再登录；手动重新登录仍可用。
               if (isFreePlanType(job.planType)) {
                 summary.freePlan += accounts.length;
+                return;
+              }
+              // 降智账号不自动更新到 Sub2API，重登也就没有意义。
+              if (isDegradedJob(job)) {
+                summary.degraded += accounts.length;
                 return;
               }
               if (isAutoRepairCoolingDown(job)) {
@@ -3403,6 +3458,7 @@ async function retryPendingSub2ApiUploads(config, summary) {
         || !job.resultSaved
         || job.status !== "completed"
         || job.autoRepairOperation
+        || isDegradedJob(job)
         || isAutoRepairCoolingDown(job)
       ) return;
 
@@ -4409,6 +4465,89 @@ function extractAccountPlanType(account) {
   return String(accessAuth?.chatgpt_plan_type || "").trim().toLowerCase();
 }
 
+// 令牌只从本地导入文件读取，不刷新，避免顶掉 Sub2API 正在使用的刷新令牌。
+async function measureJobQuality(job, options) {
+  try {
+    if (job.sub2apiProxyId > 0 && !job.proxyUrl) await reloadMissingJobCredentials(job);
+    if (job.sub2apiProxyId > 0 && !job.proxyUrl) return { status: null, reason: "账号的代理信息无法读取" };
+    const credentials = (await readSub2ApiExport(job)).accounts[0]?.credentials;
+    return await qualityChecker.check({
+      accessToken: credentials?.access_token,
+      accountId: credentials?.chatgpt_account_id,
+      proxyUrl: job.proxyUrl,
+    }, options);
+  } catch (error) {
+    return { status: null, reason: String(error?.message || error).slice(0, 200) };
+  }
+}
+
+// 没测出来时保留上一次的标记，只记录原因。
+function checkJobQuality(job, options) {
+  const { attempt } = job;
+  if (job.qualityCheck?.attempt === attempt) return job.qualityCheck.promise;
+  const check = { attempt };
+  check.promise = (async () => {
+    const { status, reason } = await measureJobQuality(job, options);
+    // 测试期间账号被删除或重新登录过，这次的结果已经过时。
+    if (shuttingDown || job.deleted || job.attempt !== attempt) return;
+    job.qualityError = status ? null : reason;
+    if (status) {
+      job.qualityStatus = status;
+      job.qualityReason = reason;
+      job.qualityCheckedAt = new Date().toISOString();
+      syncUploadStatusWithQuality(job);
+    }
+    appendJobLog(job, `[quality] 智商测试：${status === "full" ? "满血" : status === "degraded" ? "降智" : "未测出"}（${reason}）。\n`);
+    await saveJobMetadata(job);
+  })().catch((error) => {
+    console.error(`[quality] ${job.email} 保存测试结果出错：${String(error?.message || error)}`);
+  }).finally(() => {
+    if (job.qualityCheck === check) job.qualityCheck = null;
+  });
+  job.qualityCheck = check;
+  return check.promise;
+}
+
+function syncUploadStatusWithQuality(job) {
+  if (isDegradedJob(job) && job.autoUploadReadyAt) markDegradedUploadSkipped(job);
+  if (job.qualityStatus === "full" && job.autoUploadError === DEGRADED_UPLOAD_SKIPPED) {
+    job.autoUploadStatus = "idle";
+    job.autoUploadError = null;
+    if (job.status === "completed") job.prompt = LOGIN_COMPLETED_PROMPT;
+  }
+}
+
+function markDegradedUploadSkipped(job) {
+  clearAutoUploadRequest(job);
+  job.autoUploadStatus = "skipped";
+  job.autoUploadError = DEGRADED_UPLOAD_SKIPPED;
+  if (job.status === "completed") job.prompt = `授权完成，${DEGRADED_UPLOAD_SKIPPED}`;
+  appendJobLog(job, "[upload] 账号降智，已跳过自动上传 Sub2API；需要时可以手动上传。\n");
+}
+
+// 登录完成后先测智商，降智的不上传；没测出来的照常上传。
+async function uploadAfterQualityCheck(job) {
+  const { attempt } = job;
+  job.uploadPendingAttempt = attempt;
+  try {
+    await checkJobQuality(job, { urgent: true });
+    await withEmailJobLock(job.email, async () => {
+      if (shuttingDown || job.deleted || job.attempt !== attempt) return;
+      if (isDegradedJob(job) && (job.autoRepairOperation || job.autoUploadSub2Api)) {
+        markDegradedUploadSkipped(job);
+        touch(job);
+        await saveJobMetadata(job);
+        await finishSub2ApiAutoRepairFailure(job, DEGRADED_UPLOAD_SKIPPED);
+        return;
+      }
+      const repaired = await finishSub2ApiAutoRepairSuccess(job);
+      if (!repaired) await queueSub2ApiAutoUpload(job);
+    });
+  } finally {
+    if (job.uploadPendingAttempt === attempt) job.uploadPendingAttempt = null;
+  }
+}
+
 async function readExportedAccountPlanType(outputPath) {
   try {
     const data = JSON.parse(await fs.readFile(outputPath, "utf8"));
@@ -4432,10 +4571,14 @@ function isAutoUploadReady(job) {
   return Boolean(job.autoUploadSub2Api && job.autoUploadReadyAt && job.status === "completed" && job.resultSaved);
 }
 
-// 等待用户输入的账号不算，否则没人填写时整批都无法上传。
+// 刚登录完、还在测智商的账号也算；等待用户输入的账号不算，否则没人填写时整批都无法上传。
 function isAutoUploadLoginRunning(job) {
   return job.autoUploadSub2Api
-    && (isAuthRunningStatus(job.status) || (job.status === "email_otp" && job.mailPollRunning));
+    && (
+      isAuthRunningStatus(job.status)
+      || (job.status === "email_otp" && job.mailPollRunning)
+      || (job.uploadPendingAttempt && !job.autoUploadReadyAt)
+    );
 }
 
 async function queueSub2ApiAutoUpload(job) {
@@ -4446,7 +4589,7 @@ async function queueSub2ApiAutoUpload(job) {
     job.autoUploadReadyAt = Date.now();
     job.autoUploadStatus = "pending";
     job.autoUploadError = null;
-    job.prompt = "授权完成，等同批账号登录完后一起上传到 Sub2API";
+    if (job.status === "completed") job.prompt = "授权完成，等同批账号登录完后一起上传到 Sub2API";
     scheduleAutoUploadCheck();
   } else {
     clearAutoUploadRequest(job);
@@ -4654,6 +4797,11 @@ function publicJob(job) {
     autoUploadError: job.autoUploadError || null,
     autoUploadedAt: job.autoUploadedAt || null,
     planType: job.planType || null,
+    quality: jobQuality(job),
+    qualityChecking: Boolean(job.qualityCheck),
+    qualityReason: job.qualityReason || null,
+    qualityError: job.qualityError || null,
+    qualityCheckedAt: job.qualityCheckedAt || null,
     attempt: job.attempt,
     queuePosition: job.status === "queued" ? getQueuePosition(job) : 0,
   };
@@ -4670,6 +4818,7 @@ function publicSelectionJob(job) {
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
     canAddPassword: canAddPassword(job),
+    canCheckQuality: canCheckQuality(job),
   };
 }
 
@@ -5487,8 +5636,20 @@ function restoredAutoRepairState(metadata = {}) {
       : { autoUploadStatus: metadata.auto_upload_status || "idle", autoUploadError: metadata.auto_upload_error || null }),
     autoUploadedAt: metadata.auto_uploaded_at || null,
     planType: metadata.plan_type || null,
+    ...restoredQualityState(metadata),
     sub2apiProxyId: Number(metadata.sub2api_proxy_id || 0) || 0,
     sub2apiProxyLabel: metadata.sub2api_proxy_label || null,
+  };
+}
+
+function restoredQualityState(metadata = {}) {
+  return {
+    qualityStatus: ["full", "degraded"].includes(metadata.quality_status) ? metadata.quality_status : null,
+    qualityReason: metadata.quality_reason || null,
+    qualityError: metadata.quality_error || null,
+    qualityCheckedAt: metadata.quality_checked_at || null,
+    qualityCheck: null,
+    uploadPendingAttempt: null,
   };
 }
 
@@ -6108,6 +6269,10 @@ async function saveJobMetadata(job) {
         auto_upload_error: job.autoUploadError || null,
         auto_uploaded_at: job.autoUploadedAt || null,
         plan_type: job.planType || null,
+        quality_status: job.qualityStatus || null,
+        quality_reason: job.qualityReason || null,
+        quality_error: job.qualityError || null,
+        quality_checked_at: job.qualityCheckedAt || null,
         sub2api_proxy_id: Number(job.sub2apiProxyId || 0) || 0,
         sub2api_proxy_label: job.sub2apiProxyLabel || null,
         updated_at: new Date().toISOString(),
@@ -6366,11 +6531,13 @@ async function shutdown() {
     }
     clearTimeout(autoUploadTimer);
     for (const controller of sub2ApiRequestControllers) controller.abort();
+    qualityChecker.close();
     await Promise.allSettled([
       sub2ApiMonitorPromise,
       ...sub2ApiRequestPromises,
       ...sub2ApiAutoRepairPromises,
       ...sub2ApiAutoUploadPromises,
+      ...[...jobs.values()].map((job) => job.qualityCheck?.promise),
     ].filter(Boolean));
     const activeJobs = [...jobs.values()].filter((job) => isActive(job.status));
     const childWaits = activeJobs

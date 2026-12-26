@@ -17,6 +17,7 @@ import {
   EyeOff,
   FileText,
   Filter,
+  Gauge,
   Globe2,
   Link2,
   KeyRound,
@@ -478,6 +479,9 @@ function App() {
         attention: serverAuthFilterCounts.attention ?? 0,
         completed: serverAuthFilterCounts.completed ?? 0,
         healthy: serverAuthFilterCounts.healthy ?? 0,
+        full: serverAuthFilterCounts.full ?? 0,
+        degraded: serverAuthFilterCounts.degraded ?? 0,
+        untested: serverAuthFilterCounts.untested ?? 0,
         failed: serverAuthFilterCounts.failed ?? 0,
         deletableFailed: serverAuthFilterCounts.deletableFailed ?? serverAuthFilterCounts.failed ?? 0,
       };
@@ -488,6 +492,9 @@ function App() {
       attention: jobs.filter((job) => isAttentionStatus(job.status)).length,
       completed: jobs.filter((job) => job.status === "completed").length,
       healthy: jobs.filter(isHealthyJob).length,
+      full: jobs.filter((job) => job.quality === "full").length,
+      degraded: jobs.filter((job) => job.quality === "degraded").length,
+      untested: jobs.filter((job) => job.quality === "untested").length,
       failed: jobs.filter((job) => (
         ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)
         || job.autoUploadStatus === "failed"
@@ -510,6 +517,7 @@ function App() {
       if (effectiveAuthFilter === "attention") return isAttentionStatus(job.status);
       if (effectiveAuthFilter === "completed") return job.status === "completed";
       if (effectiveAuthFilter === "healthy") return isHealthyJob(job);
+      if (["full", "degraded", "untested"].includes(effectiveAuthFilter)) return job.quality === effectiveAuthFilter;
       if (effectiveAuthFilter === "failed") {
         return ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)
           || job.autoUploadStatus === "failed"
@@ -535,6 +543,8 @@ function App() {
   const canForceReloginSelected = selectedJobs.length > 0 && selectedJobs.length === selectedJobIds.size
     && forceReloginSelectedCount > 0;
   const canUploadSelected = selectedJobs.length > 0 && downloadableSelectedCount > 0;
+  const qualityTargetCount = jobSelectionIndex.filter((job) => job.canCheckQuality).length;
+  const qualityCheckingCount = stats.qualityChecking || 0;
 
   function switchSection(section) {
     if (section === activeSection) return;
@@ -1075,6 +1085,33 @@ function App() {
     }
   }
 
+  // 传 ids 时只测选中的账号，否则测试当前筛选结果里的全部账号。
+  async function checkQuality(ids = null) {
+    if (batchAction) return;
+    setBatchAction("quality");
+    try {
+      const data = await apiFetch(token, "/api/jobs/quality-check", {
+        method: "POST",
+        body: JSON.stringify(ids ? { ids } : {
+          emails: emailFilter,
+          statusFilter: authFilter,
+          search: debouncedSearch,
+        }),
+      });
+      const skipped = [
+        data.skippedFree && `free ${data.skippedFree} 个`,
+        data.skipped && `未登录完成 ${data.skipped} 个`,
+      ].filter(Boolean).join("、");
+      pushToast(`已开始测试 ${data.started} 个账号的智商${skipped ? `（跳过 ${skipped}）` : ""}`);
+      if (ids) setSelectedJobIds(new Set());
+      setError("");
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBatchAction("");
+    }
+  }
+
   async function exportSelectedSource() {
     if (!selectedJobIds.size || batchAction) return;
     setBatchAction("source");
@@ -1519,13 +1556,18 @@ function App() {
                   ["completed", "已完成", authSummary.completed],
                   ["healthy", "正常运行", authSummary.healthy, "已完成、已上传到 Sub2API 且不是 free 的账号"],
                   ["failed", "失败", authSummary.failed],
+                  ...(features.qualityCheck ? [
+                    ["full", "满血", authSummary.full, "智商测试结果为满血的付费账号"],
+                    ["degraded", "降智", authSummary.degraded, "智商测试结果为降智的付费账号，不会自动上传到 Sub2API"],
+                    ["untested", "未测", authSummary.untested, "已登录完成、还没有智商测试结果的付费账号"],
+                  ] : []),
                 ].map(([key, label, count, title]) => (
                   <button
                     key={key}
                     type="button"
                     role="tab"
                     aria-selected={authFilter === key}
-                    className={`${authFilter === key ? "active" : ""} ${key === "attention" && count > 0 ? "has-attention" : ""} ${key === "failed" && count > 0 ? "has-danger" : ""}`}
+                    className={`${authFilter === key ? "active" : ""} ${key === "attention" && count > 0 ? "has-attention" : ""} ${["failed", "degraded"].includes(key) && count > 0 ? "has-danger" : ""}`}
                     title={title}
                     onClick={() => setAuthFilter(key)}
                   >
@@ -1555,6 +1597,18 @@ function App() {
                   )}
                 </div>
 
+                {features.qualityCheck && (qualityTargetCount > 0 || qualityCheckingCount > 0) && (
+                  <button
+                    type="button"
+                    className="ghost-chip-btn"
+                    onClick={() => checkQuality()}
+                    disabled={Boolean(batchAction) || qualityCheckingCount > 0}
+                    title="测试当前筛选结果里全部已登录的付费账号，自动跳过 free"
+                  >
+                    {qualityCheckingCount > 0 ? <LoaderCircle className="spin" size={14} /> : <Gauge size={14} />}
+                    {qualityCheckingCount > 0 ? `智商测试中，剩余 ${qualityCheckingCount}` : `一键智商测试 (${qualityTargetCount})`}
+                  </button>
+                )}
                 {features.bulkActions && (jobSelectionIndex.length > authJobs.length || authSummary.deletableFailed > 0 || (features.cancelAll && (stats.active || stats.queued) > 0)) && (
                   <div className="quick-select-group">
                     {jobSelectionIndex.length > authJobs.length && (
@@ -1699,6 +1753,17 @@ function App() {
                       >
                         {batchAction === "upload" ? <LoaderCircle className="spin" size={14} /> : <Send size={14} />}
                         上传 Sub2API
+                      </button>
+                    )}
+                    {features.qualityCheck && (
+                      <button
+                        type="button"
+                        className="secondary-button dock-btn"
+                        onClick={() => checkQuality([...selectedJobIds])}
+                        disabled={!selectedJobs.some((job) => job.canCheckQuality) || Boolean(batchAction)}
+                      >
+                        {batchAction === "quality" ? <LoaderCircle className="spin" size={14} /> : <Gauge size={14} />}
+                        智商测试
                       </button>
                     )}
                     <button type="button" className="regenerate-button dock-btn" onClick={reauthorizeSelected} disabled={!canReauthorizeSelected || Boolean(batchAction)}>
@@ -2521,6 +2586,7 @@ function AuthJobRow({
                 </span>
               )}
               <PlanTypeBadge job={job} />
+              <QualityBadge job={job} />
               {job.sub2apiProxyLabel && (
                 <span className="proxy-ip-pill" title={`登录与 Sub2API 共用代理 #${job.sub2apiProxyId}`}>
                   <Globe2 size={10} />{job.sub2apiProxyLabel}
@@ -2763,6 +2829,26 @@ function PlanTypeBadge({ job }) {
   return <span className="plan-pill paid">{label}</span>;
 }
 
+function QualityBadge({ job }) {
+  if (!job.quality) return null;
+  if (job.qualityChecking) {
+    return <span className="auto-upload-pill pending"><LoaderCircle className="spin" size={10} />测试智商中</span>;
+  }
+  const lastError = job.qualityError ? `最近一次没测出来：${job.qualityError}` : "";
+  if (job.quality === "untested") {
+    return lastError
+      ? <span className="auto-upload-pill skipped" title={lastError}><Gauge size={10} />未测出</span>
+      : null;
+  }
+  const isFull = job.quality === "full";
+  const title = [`${job.qualityReason || ""}（${formatDateTime(job.qualityCheckedAt)}）`, lastError].filter(Boolean).join("\n");
+  return (
+    <span className={`auto-upload-pill ${isFull ? "uploaded" : "failed"}`} title={title}>
+      <Gauge size={10} />{isFull ? "满血" : "降智"}
+    </span>
+  );
+}
+
 function AutoUploadBadge({ job }) {
   if (job.autoUploadStatus === "uploaded") {
     return (
@@ -2885,6 +2971,7 @@ function formatMonitorResult(result) {
   if (result.updated) parts.push(`已更新 ${result.updated} 条`);
   if (result.blocked) parts.push(`永久跳过 ${result.blocked} 条`);
   if (result.freePlan) parts.push(`跳过 free 账号 ${result.freePlan} 条`);
+  if (result.degraded) parts.push(`跳过降智账号 ${result.degraded} 条`);
   if (result.ineligible) parts.push(`需人工 ${result.ineligible} 条`);
   if (result.missingTask) parts.push(`本地无任务 ${result.missingTask} 条`);
   if (result.busy) parts.push(`正在运行 ${result.busy} 条`);
