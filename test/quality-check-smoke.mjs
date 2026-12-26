@@ -105,15 +105,19 @@ const DEGRADED = "quality-degraded@example.com";
 const UNKNOWN = "quality-unknown@example.com";
 const FREE = "quality-free@example.com";
 const freeId = "11111111-1111-4111-8111-111111111111";
-await fs.mkdir(path.join(outputRoot, freeId));
-await fs.writeFile(path.join(outputRoot, freeId, "sub2api-import-oauth.json"), JSON.stringify({
-  type: "sub2api-data",
-  version: 1,
-  accounts: [{ name: `oauth---${FREE}`, credentials: { email: FREE, access_token: tokenFor(FREE), plan_type: "free" } }],
-}));
-await fs.writeFile(path.join(outputRoot, freeId, "job-meta.json"), JSON.stringify({
-  version: 1, email: FREE, status: "completed", result_saved: true, plan_type: "free",
-}));
+const BUSY_FREE = "login-hang@example.com";
+const busyFreeId = "22222222-2222-4222-8222-222222222222";
+for (const [id, email] of [[freeId, FREE], [busyFreeId, BUSY_FREE]]) {
+  await fs.mkdir(path.join(outputRoot, id));
+  await fs.writeFile(path.join(outputRoot, id, "sub2api-import-oauth.json"), JSON.stringify({
+    type: "sub2api-data",
+    version: 1,
+    accounts: [{ name: `oauth---${email}`, credentials: { email, access_token: tokenFor(email), plan_type: "free" } }],
+  }));
+  await fs.writeFile(path.join(outputRoot, id, "job-meta.json"), JSON.stringify({
+    version: 1, email, status: "completed", result_saved: true, plan_type: "free",
+  }));
+}
 upstreamReplies.set(FULL, full);
 upstreamReplies.set(DEGRADED, degraded);
 upstreamReplies.set(UNKNOWN, () => ({ status: 401, body: errorBody({ code: "token_expired" }) }));
@@ -192,7 +196,7 @@ try {
   // 一键测试：跳过 free；恢复满血后清掉“未上传”的提示。
   upstreamReplies.set(FULL, full);
   upstreamReplies.set(DEGRADED, full);
-  assert.deepEqual(await api("/api/jobs/quality-check", {}), { started: 3, skippedFree: 1, skipped: 0 });
+  assert.deepEqual(await api("/api/jobs/quality-check", {}), { started: 3, skippedFree: 2, skipped: 0 });
   await waitFor("一键测试完成", async () => (await api("/api/jobs")).stats.qualityChecking === 0);
   assert.deepEqual((await emailsIn("full")).sort(), [DEGRADED, FULL]);
   const recovered = await findJob(DEGRADED);
@@ -215,6 +219,18 @@ try {
   assert.equal((await findJob(DEGRADED)).quality, "degraded");
   const metadata = JSON.parse(await fs.readFile(path.join(outputRoot, degradedJob.id, "job-meta.json"), "utf8"));
   assert.deepEqual([metadata.quality_status, /限流/.test(metadata.quality_error)], ["degraded", true]);
+
+  // 一键清理 free：遵守当前搜索范围，不删付费账号和正在登录的 free 账号。
+  assert.equal((await api("/api/jobs")).filterCounts.deletableFree, 2);
+  await api(`/api/jobs/${busyFreeId}/relogin`, {});
+  await waitFor("free 账号正在登录", async () => (await findJob(BUSY_FREE)).status !== "completed");
+  assert.equal((await findJob(BUSY_FREE)).planType, "free");
+  assert.equal((await api("/api/jobs/delete-free", { search: FULL })).deleted, 0);
+  assert.deepEqual((await api("/api/jobs/delete-free", {})).ids, [freeId]);
+  await assert.rejects(fs.access(path.join(outputRoot, freeId)), { code: "ENOENT" });
+  const remaining = await api("/api/jobs");
+  assert.deepEqual(remaining.selection.map((job) => job.email).sort(), [BUSY_FREE, DEGRADED, FULL, UNKNOWN].sort());
+  assert.equal(remaining.filterCounts.deletableFree, 0);
 } catch (error) {
   console.error(logs.slice(-4_000));
   throw error;

@@ -484,6 +484,7 @@ function App() {
         untested: serverAuthFilterCounts.untested ?? 0,
         failed: serverAuthFilterCounts.failed ?? 0,
         deletableFailed: serverAuthFilterCounts.deletableFailed ?? serverAuthFilterCounts.failed ?? 0,
+        deletableFree: serverAuthFilterCounts.deletableFree ?? 0,
       };
     }
     return {
@@ -1154,19 +1155,34 @@ function App() {
     }
   }
 
-  async function deleteAllFailedJobs() {
-    const failedCount = authSummary.deletableFailed || 0;
-    if (!failedCount || batchAction) return;
+  function deleteAllFailedJobs() {
+    return deleteAllJobs(
+      "delete-failed",
+      authSummary.deletableFailed,
+      "失败/无法登录的授权任务",
+      "对应的本地记录也会被清理（不会删除进行中或已完成账号）。",
+    );
+  }
+
+  function deleteAllFreeJobs() {
+    return deleteAllJobs(
+      "delete-free",
+      authSummary.deletableFree,
+      " free 账号",
+      "本地保存的密码、2FA 密钥和授权文件会一起删除，无法恢复。正在登录的账号和 Sub2API 里的账号不受影响。",
+    );
+  }
+
+  async function deleteAllJobs(action, count, label, consequence) {
+    if (!count || batchAction) return;
     const scopeHint = emailFilter.length || debouncedSearch ? "当前筛选范围内的全部" : "全部";
-    if (!window.confirm(`确定一键删除${scopeHint} ${failedCount} 个失败/无法登录的授权任务吗？对应的本地记录也会被清理（不会删除进行中或已完成账号）。`)) {
-      return;
-    }
-    setBatchAction("delete-failed");
+    if (!window.confirm(`确定一键删除${scopeHint} ${count} 个${label}吗？${consequence}`)) return;
+    setBatchAction(action);
     try {
       const payload = {};
       if (emailFilter.length) payload.emails = emailFilter;
       if (debouncedSearch) payload.search = debouncedSearch;
-      const data = await apiFetch(token, "/api/jobs/delete-failed", {
+      const data = await apiFetch(token, `/api/jobs/${action}`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
@@ -1178,7 +1194,7 @@ function App() {
           return next.size === current.size ? current : next;
         });
       }
-      pushToast(`已一键删除 ${data.deleted || 0} 个失败/无法登录任务`, "info");
+      pushToast(`已一键删除 ${data.deleted || 0} 个${label}`, "info");
       setError("");
       setCredentialFailure(credentialFailureText(data));
     } catch (requestError) {
@@ -1609,7 +1625,7 @@ function App() {
                     {qualityCheckingCount > 0 ? `智商测试中，剩余 ${qualityCheckingCount}` : `一键智商测试 (${qualityTargetCount})`}
                   </button>
                 )}
-                {features.bulkActions && (jobSelectionIndex.length > authJobs.length || authSummary.deletableFailed > 0 || (features.cancelAll && (stats.active || stats.queued) > 0)) && (
+                {features.bulkActions && (jobSelectionIndex.length > authJobs.length || authSummary.deletableFailed > 0 || authSummary.deletableFree > 0 || (features.cancelAll && (stats.active || stats.queued) > 0)) && (
                   <div className="quick-select-group">
                     {jobSelectionIndex.length > authJobs.length && (
                       <button
@@ -1634,6 +1650,18 @@ function App() {
                       >
                         {batchAction === "delete-failed" ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}
                         清理失败 ({authSummary.deletableFailed})
+                      </button>
+                    )}
+                    {authSummary.deletableFree > 0 && (
+                      <button
+                        type="button"
+                        className="delete-failed-button"
+                        onClick={deleteAllFreeJobs}
+                        disabled={Boolean(batchAction)}
+                        title="一键删除全部 free 账号的本地任务和登录资料"
+                      >
+                        {batchAction === "delete-free" ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}
+                        清理 free ({authSummary.deletableFree})
                       </button>
                     )}
                     {features.cancelAll && (stats.active || stats.queued) > 0 && (

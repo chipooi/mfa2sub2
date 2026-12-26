@@ -503,13 +503,14 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
-  if (req.method === "POST" && requestUrl.pathname === "/api/jobs/delete-failed") {
+  if (req.method === "POST" && ["/api/jobs/delete-failed", "/api/jobs/delete-free"].includes(requestUrl.pathname)) {
+    const isDeletable = requestUrl.pathname.endsWith("free") ? isDeletableFreeAuthJob : isDeletableFailedAuthJob;
     const body = await readJson(req);
     const emails = Array.isArray(body.emails) && body.emails.length ? normalizeEmailFilter(body.emails) : null;
     const emailSet = emails?.length ? new Set(emails) : null;
     const search = String(body.search || "").trim().toLowerCase();
     const targets = listUniqueJobs().filter((job) => (
-      isDeletableFailedAuthJob(job)
+      isDeletable(job)
       && (!emailSet || emailSet.has(job.email.toLowerCase()))
       && matchesAuthSearch(job, search)
     ));
@@ -518,7 +519,7 @@ async function handleApi(req, res, requestUrl) {
     for (const target of targets) {
       await withEmailJobLock(target.email, async () => {
         const current = findJobByEmail(target.email);
-        if (!current || !isDeletableFailedAuthJob(current)) return;
+        if (!current || !isDeletable(current)) return;
         await deleteJobsByEmail(current.email)
           .catch((error) => recordCredentialFailure(credentialFailures, current.email, error));
         deletedIds.push(current.id);
@@ -939,6 +940,11 @@ function isDeletableFailedAuthJob(job) {
   return ["failed", "canceled", "reauth_required"].includes(job.status) || Boolean(job.autoRepairBlocked);
 }
 
+// 正在重新登录的 free 账号可能变回付费，不清理。
+function isDeletableFreeAuthJob(job) {
+  return isFreePlanType(job.planType) && !isActive(job.status);
+}
+
 function normalizeAuthStatusFilter(value) {
   const raw = String(value || "all").trim().toLowerCase();
   return ["all", "running", "attention", "completed", "healthy", "failed", "full", "degraded", "untested"].includes(raw) ? raw : "all";
@@ -992,6 +998,7 @@ async function sendJobsPage(res, requestedPage, options = {}) {
     degraded: baseJobs.filter((job) => jobQuality(job) === "degraded").length,
     untested: baseJobs.filter((job) => jobQuality(job) === "untested").length,
     deletableFailed: baseJobs.filter(isDeletableFailedAuthJob).length,
+    deletableFree: baseJobs.filter(isDeletableFreeAuthJob).length,
   };
   const visibleJobs = statusFilter === "all"
     ? baseJobs
