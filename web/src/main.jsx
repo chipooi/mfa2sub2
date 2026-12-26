@@ -1583,7 +1583,7 @@ function App() {
                     type="button"
                     role="tab"
                     aria-selected={authFilter === key}
-                    className={`${authFilter === key ? "active" : ""} ${key === "attention" && count > 0 ? "has-attention" : ""} ${["failed", "degraded"].includes(key) && count > 0 ? "has-danger" : ""}`}
+                    className={`${authFilter === key ? "active" : ""} ${key === "attention" && count > 0 ? "has-attention" : ""} ${["failed", "degraded"].includes(key) && count > 0 ? "has-danger" : ""} ${key === "full" && count > 0 ? "has-full" : ""}`}
                     title={title}
                     onClick={() => setAuthFilter(key)}
                   >
@@ -2614,7 +2614,6 @@ function AuthJobRow({
                 </span>
               )}
               <PlanTypeBadge job={job} />
-              <QualityBadge job={job} />
               {job.sub2apiProxyLabel && (
                 <span className="proxy-ip-pill" title={`登录与 Sub2API 共用代理 #${job.sub2apiProxyId}`}>
                   <Globe2 size={10} />{job.sub2apiProxyLabel}
@@ -2623,6 +2622,7 @@ function AuthJobRow({
               <AutoUploadBadge job={job} />
             </div>
           </div>
+          <QualityBadge job={job} />
         </div>
       </td>
       <td><StatusBadge status={job.status} /></td>
@@ -2860,19 +2860,19 @@ function PlanTypeBadge({ job }) {
 function QualityBadge({ job }) {
   if (!job.quality) return null;
   if (job.qualityChecking) {
-    return <span className="auto-upload-pill pending"><LoaderCircle className="spin" size={10} />测试智商中</span>;
+    return <span className="quality-badge checking"><LoaderCircle className="spin" size={14} />测试中</span>;
   }
   const lastError = job.qualityError ? `最近一次没测出来：${job.qualityError}` : "";
   if (job.quality === "untested") {
     return lastError
-      ? <span className="auto-upload-pill skipped" title={lastError}><Gauge size={10} />未测出</span>
+      ? <span className="quality-badge unknown" title={lastError}><Gauge size={14} />未测出</span>
       : null;
   }
   const isFull = job.quality === "full";
   const title = [`${job.qualityReason || ""}（${formatDateTime(job.qualityCheckedAt)}）`, lastError].filter(Boolean).join("\n");
   return (
-    <span className={`auto-upload-pill ${isFull ? "uploaded" : "failed"}`} title={title}>
-      <Gauge size={10} />{isFull ? "满血" : "降智"}
+    <span className={`quality-badge ${isFull ? "full" : "degraded"}`} title={title}>
+      <Gauge size={16} />{isFull ? "满血" : "降智"}
     </span>
   );
 }

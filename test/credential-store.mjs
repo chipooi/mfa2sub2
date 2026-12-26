@@ -23,9 +23,10 @@ try {
     password: "test-password",
     totpSecret: "JBSWY3DPEHPK3PXP",
     proxyUrl: "socks5h://user:secret@proxy.example:5000",
+    loginProxyUrl: "socks5h://user-sid-login:secret@proxy.example:5000",
   };
 
-  assert.deepEqual(await store.load(email), { password: "", totpSecret: "", proxyUrl: "" });
+  assert.deepEqual(await store.load(email), { password: "", totpSecret: "", proxyUrl: "", loginProxyUrl: "" });
   await store.save(email, credentials);
   assert.deepEqual(await store.load(email.toLowerCase()), credentials);
 
@@ -33,6 +34,7 @@ try {
     password: "更新后的密码",
     totpSecret: "NB2W45DFOIZAQWER",
     proxyUrl: "http://updated:secret@proxy.example:8080",
+    loginProxyUrl: "",
   };
   await store.save(email, updatedCredentials);
   assert.deepEqual(await store.load(email), updatedCredentials);
@@ -44,14 +46,14 @@ try {
   assert.equal(encryptedAtRest.includes(updatedCredentials.proxyUrl), false);
 
   await store.delete(email);
-  assert.deepEqual(await store.load(email), { password: "", totpSecret: "", proxyUrl: "" });
+  assert.deepEqual(await store.load(email), { password: "", totpSecret: "", proxyUrl: "", loginProxyUrl: "" });
 
   if (process.platform === "win32") {
     const realStore = createCredentialStore({ windowsRoot: path.join(tempRoot, "real-dpapi") });
     await realStore.save(email, credentials);
     assert.deepEqual(await realStore.load(email), credentials);
     await realStore.delete(email);
-    assert.deepEqual(await realStore.load(email), { password: "", totpSecret: "", proxyUrl: "" });
+    assert.deepEqual(await realStore.load(email), { password: "", totpSecret: "", proxyUrl: "", loginProxyUrl: "" });
   }
 
   let macKey = "";
@@ -97,6 +99,7 @@ try {
     password: credentials.password,
     totpSecret: credentials.totpSecret,
     proxyUrl: "",
+    loginProxyUrl: "",
   });
 
   // 命令不读输入就退出、或根本无法启动时，只应返回错误，不能让进程崩溃

@@ -54,6 +54,7 @@ export function createCredentialStore(options = {}) {
         password: typeof credentials.password === "string" ? credentials.password : "",
         totpSecret: typeof credentials.totpSecret === "string" ? credentials.totpSecret : "",
         proxyUrl: typeof credentials.proxyUrl === "string" ? credentials.proxyUrl : "",
+        loginProxyUrl: typeof credentials.loginProxyUrl === "string" ? credentials.loginProxyUrl : "",
       });
       if (platform === "darwin") {
         await saveMacCredential(macRoot, email, payload, securityRunner);
@@ -293,6 +294,7 @@ function parseCredentialPayload(value) {
       password: typeof data.password === "string" ? data.password : "",
       totpSecret: typeof data.totpSecret === "string" ? data.totpSecret : "",
       proxyUrl: typeof data.proxyUrl === "string" ? data.proxyUrl : "",
+      loginProxyUrl: typeof data.loginProxyUrl === "string" ? data.loginProxyUrl : "",
     };
   } catch {
     // Older macOS writes used the interactive `security -w` prompt, which
@@ -303,6 +305,7 @@ function parseCredentialPayload(value) {
       password: extractCompleteJsonString(raw, "password"),
       totpSecret: extractCompleteJsonString(raw, "totpSecret"),
       proxyUrl: extractCompleteJsonString(raw, "proxyUrl"),
+      loginProxyUrl: extractCompleteJsonString(raw, "loginProxyUrl"),
     };
   }
 }
@@ -320,7 +323,7 @@ function extractCompleteJsonString(raw, key) {
 }
 
 function emptyCredentials() {
-  return { password: "", totpSecret: "", proxyUrl: "" };
+  return { password: "", totpSecret: "", proxyUrl: "", loginProxyUrl: "" };
 }
 
 function isBase64(value) {

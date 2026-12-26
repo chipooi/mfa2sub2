@@ -42,6 +42,9 @@
   --amber-soft: rgba(245, 158, 11, 0.14);
   --amber-border: rgba(245, 158, 11, 0.32);
 
+  --blue-bright: #60a5fa;
+  --blue-soft: rgba(37, 99, 235, 0.2);
+
   --danger: #f43f5e;
   --danger-bright: #fb7185;
   --danger-soft: rgba(244, 63, 94, 0.14);
@@ -92,6 +95,9 @@
   --amber-bright: #b45309;
   --amber-soft: rgba(217, 119, 6, 0.12);
   --amber-border: rgba(217, 119, 6, 0.3);
+
+  --blue-bright: #1d4ed8;
+  --blue-soft: rgba(37, 99, 235, 0.12);
 
   --danger: #e11d48;
   --danger-bright: #be123c;
@@ -753,6 +759,7 @@ button { letter-spacing: 0; }
 }
 .filter-pills button.has-attention:not(.active) { color: var(--amber-bright); }
 .filter-pills button.has-danger:not(.active) { color: var(--danger-bright); }
+.filter-pills button.has-full:not(.active) { color: var(--blue-bright); }
 .pill-count {
   padding: 1px 6px;
   border-radius: 999px;
@@ -772,6 +779,10 @@ button { letter-spacing: 0; }
 .filter-pills button.has-danger .pill-count {
   background: var(--danger-soft);
   color: var(--danger-bright);
+}
+.filter-pills button.has-full .pill-count {
+  background: var(--blue-soft);
+  color: var(--blue-bright);
 }
 
 .table-controls-right {
@@ -1004,10 +1015,10 @@ th {
   letter-spacing: 0.04em;
 }
 .auth-table th:nth-child(1), .mfa-table th:nth-child(1) { width: 44px; padding: 0 8px; }
-.auth-table th:nth-child(2) { width: 27%; }
+.auth-table th:nth-child(2) { width: 35%; }
 .auth-table th:nth-child(3) { width: 10%; }
-.auth-table th:nth-child(4) { width: 27%; }
-.auth-table th:nth-child(5) { width: 12%; }
+.auth-table th:nth-child(4) { width: 21%; }
+.auth-table th:nth-child(5) { width: 10%; }
 .auth-table th:nth-child(6) { width: 24%; }
 
 .mfa-table th:nth-child(2) { width: 24%; }
@@ -1112,6 +1123,7 @@ tbody tr:last-child td { border-bottom: 0; }
   transition: color 0.15s ease;
 }
 .copy-email-btn:hover strong { color: var(--cyan-bright); }
+.auth-table .copy-email-btn strong { white-space: normal; overflow-wrap: anywhere; }
 .copy-indicator {
   flex: 0 0 auto;
   display: grid;
@@ -1175,6 +1187,30 @@ tbody tr:last-child td { border-bottom: 0; }
 .auto-upload-pill.pending { color: var(--cyan-bright); background: var(--cyan-soft); border: 1px solid var(--cyan-border); }
 .auto-upload-pill.skipped { color: var(--amber-bright); background: var(--amber-soft); border: 1px solid var(--amber-border); }
 .auto-upload-pill.failed { color: var(--danger-bright); background: var(--danger-soft); border: 1px solid var(--danger-border); }
+
+/* 智商测试结果：实心大标签，固定在账号栏右侧，整列对齐 */
+.quality-badge {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.quality-badge.full, .quality-badge.degraded {
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+.quality-badge.full { background: #2563eb; }
+.quality-badge.degraded { background: #dc2626; }
+.quality-badge.checking { color: var(--cyan-bright); background: var(--cyan-soft); border-color: var(--cyan-border); }
+.quality-badge.unknown { color: var(--amber-bright); background: var(--amber-soft); border-color: var(--amber-border); }
 
 /* Security Badges */
 .security-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

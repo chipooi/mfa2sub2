@@ -310,7 +310,12 @@ export class TlsFingerprintTransport {
   }
 
   hasConfiguredProxy() {
-    return this.enabled && this.configuredProxy !== UNCONFIGURED && Boolean(this.configuredProxy);
+    return Boolean(this.activeProxy());
+  }
+
+  // 当前实际使用的代理，包含本次登录随机生成的会话编号。
+  activeProxy() {
+    return this.enabled && this.configuredProxy !== UNCONFIGURED ? this.configuredProxy : null;
   }
 
   async send(message) {

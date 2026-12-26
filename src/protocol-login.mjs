@@ -318,6 +318,7 @@ async function run() {
         fallbackClientId: args.codexClientId || DEFAULT_CODEX_CLIENT_ID,
         transport,
       });
+      reportLoginProxy(transport);
       console.log(`[ok] Saved sub2api import: ${targetPath}`);
       console.log(`[ok] Refreshed OAuth account: ${refreshed.email || "<unknown>"}`);
       return;
@@ -658,6 +659,7 @@ async function run() {
       });
       await writeJsonAtomic(sub2apiOutPath, sub2apiExport.data);
       await removeProtocolCheckpoint(checkpointPath);
+      reportLoginProxy(transport);
       console.log(`[ok] Saved sub2api import: ${sub2apiOutPath}`);
       console.log(`[ok] Account: ${sub2apiExport.account.name}`);
       console.log(`[ok] Email: ${sub2apiExport.account.credentials.email || "<unknown>"}`);
@@ -675,6 +677,11 @@ async function run() {
   } finally {
     await transport.close();
   }
+}
+
+// 代理地址带密码，只通过进程间通道告诉控制台，不写入日志。
+function reportLoginProxy(transport) {
+  process.send?.({ type: "login-proxy", proxyUrl: transport.activeProxy() }, () => {});
 }
 
 async function addChatgptPassword(client, {

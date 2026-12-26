@@ -31,7 +31,7 @@ const upstream = await listen(async (req, res) => {
   assert.equal(wav.toString("latin1", 0, 4) + wav.toString("latin1", 8, 12), "RIFFWAVE");
   assert.equal(wav.readUInt32LE(40), wav.length - 44, "音频长度应与文件头一致");
   const kind = wav.length > 1_000 ? "beep" : "silent";
-  upstreamRequests.push({ email: claims.email, kind, model: body.model, accountId: req.headers["chatgpt-account-id"] });
+  upstreamRequests.push({ email: claims.email, kind, model: body.model, accountId: req.headers["chatgpt-account-id"], proxy: proxyUser(proxy) });
   const reply = upstreamReplies.get(claims.email)({
     kind,
     count: upstreamRequests.filter((item) => item.email === claims.email).length,
@@ -51,6 +51,8 @@ const errorBody = (error) => JSON.stringify({ error });
 const full = () => ({ headers: SAFETY, body: streamReply("ok") });
 const degraded = ({ kind }) => ({ body: streamReply(kind === "beep" ? "NO_AUDIO" : "I can't hear any audio.") });
 const requestsFor = (email) => upstreamRequests.filter((item) => item.email === email);
+const proxyUser = (header) => Buffer.from(header.replace("Basic ", ""), "base64").toString("utf8").split(":")[0];
+const lastProxyOf = (email) => requestsFor(email).at(-1).proxy;
 const proxyFor = (name) => upstream.url.replace("http://", `http://${name}:pass@`);
 const tokenFor = (email) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ email })).toString("base64url")}.signature`;
 
@@ -130,7 +132,7 @@ const DEGRADED = "quality-degraded@example.com";
 const UNKNOWN = "quality-unknown@example.com";
 const FREE = "quality-free@example.com";
 const freeId = "11111111-1111-4111-8111-111111111111";
-const BUSY_FREE = "login-hang@example.com";
+const BUSY_FREE = "login-hang-free@example.com";
 const busyFreeId = "22222222-2222-4222-8222-222222222222";
 for (const [id, email] of [[freeId, FREE], [busyFreeId, BUSY_FREE]]) {
   await fs.mkdir(path.join(outputRoot, id));
@@ -181,7 +183,7 @@ try {
 
   await api("/api/jobs/batch", {
     text: [FULL, DEGRADED, UNKNOWN].map((email) => `${email}----saved-test-password`).join("\n"),
-    proxyUrl: proxyFor("console"),
+    proxyUrl: proxyFor("console-sid-template"),
     autoUploadSub2Api: true,
     sub2apiConfig,
   });
@@ -196,6 +198,19 @@ try {
   assert.equal(unknownJob.quality, "untested");
   assert.match(unknownJob.qualityError, /重新登录后再测/);
   assert.equal((await findJob(FREE)).quality, null);
+
+  // 每次登录都会换会话编号，测试必须用登录时那个会话，而不是账号配置里的原始代理。
+  const loginProxy = lastProxyOf(FULL);
+  assert.match(loginProxy, /^console-sid-\w+$/);
+  assert.notEqual(loginProxy, "console-sid-template");
+  assert.notEqual(loginProxy, lastProxyOf(DEGRADED), "不同账号登录时的会话不同");
+  assert.ok(requestsFor(DEGRADED).every(({ proxy }) => proxy === lastProxyOf(DEGRADED)), "复验也用同一个代理");
+  // 之后只改代理、不重新登录，令牌仍来自原来的代理，继续用它测试。
+  await api("/api/jobs/batch", { text: `${FULL}----saved-test-password`, proxyUrl: proxyFor("changed"), autoUploadSub2Api: false });
+  const requestCount = requestsFor(FULL).length;
+  await api("/api/jobs/quality-check", { emails: [FULL] });
+  await waitFor("更换代理后重新测试", async () => requestsFor(FULL).length > requestCount && (await api("/api/jobs")).stats.qualityChecking === 0);
+  assert.equal(lastProxyOf(FULL), loginProxy);
 
   const { filterCounts } = await api("/api/jobs");
   assert.deepEqual([filterCounts.full, filterCounts.degraded, filterCounts.untested], [1, 1, 1]);
@@ -215,6 +230,7 @@ try {
   const repaired = await checkMonitor(FULL);
   assert.deepEqual([repaired.degraded, repaired.started], [0, 1], JSON.stringify(repaired));
   await waitFor("重登后标记为降智", async () => (await findJob(FULL)).quality === "degraded" && (await findJob(FULL)).autoUploadStatus === "skipped");
+  assert.equal(lastProxyOf(FULL), "changed", "重新登录后改用新登录的代理");
   assert.deepEqual(remoteUpdates, [], "重登后降智的账号不应更新到 Sub2API");
   assert.equal((await checkMonitor(FULL)).degraded, 1, "之后的巡检应跳过它");
   remoteErrorAccounts = [];

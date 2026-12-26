@@ -5,6 +5,8 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 
+import { rotateProxySession } from "../src/tls-transport.mjs";
+
 const args = parseArgs(process.argv.slice(2));
 const rl = readline.createInterface({ input, output });
 
@@ -259,7 +261,7 @@ try {
     return;
   }
 
-  if (args.email === "login-hang@example.com") await new Promise((resolve) => setTimeout(resolve, 60_000));
+  if (args.email?.startsWith("login-hang")) await new Promise((resolve) => setTimeout(resolve, 60_000));
   if (args.email === "slow-login-batch@example.com") await new Promise((resolve) => setTimeout(resolve, 2_000));
 
   if (["mfa-prompt@example.com", "batch-mfa-prompt@example.com"].includes(args.email)) {
@@ -390,6 +392,9 @@ async function writeCompleted(outputPath, email, tokenPrefix = "test", options =
     proxies: [],
     accounts: [account],
   }, null, 2)}\n`);
+  // 与真实登录一样，每次登录随机更换会话编号，再把实际使用的代理告诉控制台。
+  const proxyTemplate = process.env.CHATGPT_PROXY_URL;
+  process.send?.({ type: "login-proxy", proxyUrl: proxyTemplate ? rotateProxySession(proxyTemplate) : null });
   console.log(`[ok] Saved sub2api import: ${outputPath}`);
 }
 

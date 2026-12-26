@@ -1081,6 +1081,7 @@ async function startJob(email, credentials = {}, proxyUrl = null, options = {}) 
     hasPasswordCredential: Boolean(password),
     hasTotpCredential: Boolean(totpSecret),
     proxyUrl,
+    loginProxyUrl: null,
     sub2apiProxyId: Number(options.sub2apiProxyId || 0) || 0,
     sub2apiProxyLabel: options.sub2apiProxyLabel ? String(options.sub2apiProxyLabel) : null,
     mailApiUrl,
@@ -1286,9 +1287,10 @@ function launchJob(job, options = {}) {
         String(process.env.TOSUB2_TLS_PROFILE || "").trim()
         || (!job.proxyUrl ? String(options.tlsProfile || DEFAULT_TLS_PROFILE) : ""),
     },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe", "ipc"],
   });
   job.child = child;
+  let loginProxyUrl = job.proxyUrl;
 
   child.stdout.on("data", (chunk) => {
     if (job.runId === runId) consumeOutput(job, chunk.toString("utf8"));
@@ -1304,15 +1306,29 @@ function launchJob(job, options = {}) {
       else failJob(job, `无法启动登录进程：${error.message}`);
     });
   });
+  child.on("message", (message) => {
+    if (message?.type === "login-proxy") loginProxyUrl = message.proxyUrl;
+  });
   child.on("close", (code, signal) => {
-    void withEmailJobLock(job.email, () => handleChildClose(job, { code, signal, mode, runId }))
+    void withEmailJobLock(job.email, () => handleChildClose(job, { code, signal, mode, runId, loginProxyUrl }))
       .catch((error) => {
         handleChildCloseFailure(job, mode, runId, error);
       });
   });
 }
 
-async function handleChildClose(job, { code, signal, mode, runId }) {
+// 记住取得当前令牌时实际用的代理，之后测试智商用同一个出口。
+async function saveLoginProxy(job, loginProxyUrl) {
+  if (job.loginProxyUrl === loginProxyUrl) return;
+  job.loginProxyUrl = loginProxyUrl;
+  try {
+    await saveStoredLoginCredentials(job.email, job);
+  } catch (error) {
+    appendJobLog(job, `[proxy] 本次登录使用的代理未能保存，重启服务后将改用账号当前代理测试智商：${error.message}\n`);
+  }
+}
+
+async function handleChildClose(job, { code, signal, mode, runId, loginProxyUrl }) {
   if (job.runId !== runId) return;
   stopMailPolling(job);
   job.child = null;
@@ -1333,6 +1349,7 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
   }
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
     if (mode === "full") completeAuthorizationAutomationAttempt(job);
+    await saveLoginProxy(job, loginProxyUrl);
     const planType = await readExportedAccountPlanType(job.outputPath);
     job.planType = planType || null;
     const nowIso = new Date().toISOString();
@@ -1601,6 +1618,7 @@ async function reloadMissingJobCredentials(job) {
   job.password ||= stored.password;
   job.totpSecret ||= stored.totpSecret;
   job.proxyUrl ||= stored.proxyUrl;
+  job.loginProxyUrl ||= stored.loginProxyUrl;
   if (job.password) job.hasPasswordCredential = true;
   if (job.totpSecret) job.hasTotpCredential = true;
   if (stored.password || stored.totpSecret || stored.proxyUrl) {
@@ -2698,6 +2716,7 @@ async function submitJobInput(job, body, options = {}) {
       password: rawValue,
       totpSecret: job.totpSecret,
       proxyUrl: job.proxyUrl,
+      loginProxyUrl: job.loginProxyUrl,
     });
     job.loginMode = "password";
     job.password = rawValue;
@@ -4479,12 +4498,13 @@ function extractAccountPlanType(account) {
 async function measureJobQuality(job, options) {
   try {
     if (job.sub2apiProxyId > 0 && !job.proxyUrl) await reloadMissingJobCredentials(job);
-    if (job.sub2apiProxyId > 0 && !job.proxyUrl) return { status: null, reason: "账号的代理信息无法读取" };
+    const proxyUrl = job.loginProxyUrl || job.proxyUrl;
+    if (job.sub2apiProxyId > 0 && !proxyUrl) return { status: null, reason: "账号的代理信息无法读取" };
     const credentials = (await readSub2ApiExport(job)).accounts[0]?.credentials;
     return await qualityChecker.check({
       accessToken: credentials?.access_token,
       accountId: credentials?.chatgpt_account_id,
-      proxyUrl: job.proxyUrl,
+      proxyUrl,
     }, options);
   } catch (error) {
     return { status: null, reason: String(error?.message || error).slice(0, 200) };
@@ -5138,6 +5158,7 @@ async function syncCompletedOutputs(force = false) {
           mailApiUrl,
           mailRequestBody: typeof metadata.mail_request_body === "string" ? metadata.mail_request_body : "",
           proxyUrl: storedCredentials.proxyUrl,
+          loginProxyUrl: storedCredentials.loginProxyUrl,
           mailSeenCandidateKeys: new Set(),
           mailCandidateCounts: new Map(),
           mailStatus: mailApiUrl ? "ready" : "manual",
@@ -5232,6 +5253,7 @@ async function syncCompletedOutputs(force = false) {
           mailApiUrl,
           mailRequestBody: typeof metadata.mail_request_body === "string" ? metadata.mail_request_body : "",
           proxyUrl: storedCredentials.proxyUrl,
+          loginProxyUrl: storedCredentials.loginProxyUrl,
           mailSeenCandidateKeys: new Set(),
           mailCandidateCounts: new Map(),
           mailStatus: mailApiUrl ? "ready" : "manual",
@@ -5323,6 +5345,7 @@ async function syncCompletedOutputs(force = false) {
           mailApiUrl,
           mailRequestBody: typeof metadata.mail_request_body === "string" ? metadata.mail_request_body : "",
           proxyUrl: storedCredentials.proxyUrl,
+          loginProxyUrl: storedCredentials.loginProxyUrl,
           mailSeenCandidateKeys: new Set(),
           mailCandidateCounts: new Map(),
           mailStatus: mailApiUrl ? "baseline" : "manual",
@@ -6164,7 +6187,7 @@ async function updateJobCredentials(job, credentials, options = {}) {
     || job.password !== normalized.password
     || job.totpSecret !== normalized.totpSecret
     || job.proxyUrl !== nextProxyUrl;
-  await saveStoredLoginCredentials(job.email, { ...normalized, proxyUrl: nextProxyUrl });
+  await saveStoredLoginCredentials(job.email, { ...normalized, proxyUrl: nextProxyUrl, loginProxyUrl: job.loginProxyUrl });
   if (!changed) return;
   stopMailPolling(job);
   job.loginMode = normalized.loginMode;
@@ -6298,12 +6321,13 @@ async function saveStoredLoginCredentials(email, credentials = {}) {
   const password = typeof credentials.password === "string" ? credentials.password : "";
   const totpSecret = credentials.totpSecret ? normalizeTotpSecret(credentials.totpSecret) : "";
   const proxyUrl = credentials.proxyUrl ? normalizeProxyUrl(credentials.proxyUrl) : "";
-  if (!password && !totpSecret && !proxyUrl) {
+  const loginProxyUrl = credentials.loginProxyUrl ? normalizeProxyUrl(credentials.loginProxyUrl) : "";
+  if (!password && !totpSecret && !proxyUrl && !loginProxyUrl) {
     await deleteStoredLoginCredentials(email);
     return true;
   }
   try {
-    await credentialStore.save(email, { password, totpSecret, proxyUrl });
+    await credentialStore.save(email, { password, totpSecret, proxyUrl, loginProxyUrl });
   } catch (error) {
     if (error?.status === 501) return false;
     throw error;
@@ -6314,13 +6338,16 @@ async function saveStoredLoginCredentials(email, credentials = {}) {
 async function loadStoredLoginCredentials(email) {
   try {
     const data = await credentialStore.load(email);
+    // 旧记录没有单独保存登录时的代理，沿用账号代理。
+    const loginProxyUrl = data.loginProxyUrl || data.proxyUrl;
     return {
       password: typeof data.password === "string" ? data.password : "",
       totpSecret: data.totpSecret ? normalizeTotpSecret(data.totpSecret) : "",
       proxyUrl: data.proxyUrl ? normalizeProxyUrl(data.proxyUrl) : null,
+      loginProxyUrl: loginProxyUrl ? normalizeProxyUrl(loginProxyUrl) : null,
     };
   } catch {
-    return { password: "", totpSecret: "", proxyUrl: null };
+    return { password: "", totpSecret: "", proxyUrl: null, loginProxyUrl: null };
   }
 }
 
