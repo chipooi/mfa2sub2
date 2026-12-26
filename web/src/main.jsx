@@ -925,7 +925,7 @@ function App() {
           : (data.proxyPoolLoginEnabled ? "，已按序分配代理池 IP 登录" : "");
         pushToast(
           sub2apiConfigured || data.autoUploadConfigured
-            ? `已创建 ${data.created} 条新任务${proxyHint}，完成后将自动上传 Sub2API${data.updated ? `（更新已有 ${data.updated} 条）` : ""}`
+            ? `已创建 ${data.created} 条新任务${proxyHint}，全部登录完后将批量上传到 Sub2API${data.updated ? `（更新已有 ${data.updated} 条）` : ""}`
             : `已创建 ${data.created} 条新任务（未配置 Sub2API，完成时将跳过自动上传）`,
         );
       } else {
@@ -1791,7 +1791,7 @@ function App() {
                     disabled={batchBusy}
                   />
                   <span>
-                    <strong>新账号登录完成后自动上传到 Sub2API</strong>
+                    <strong>新账号全部登录完后自动批量上传到 Sub2API</strong>
                     <small>
                       {sub2apiConfigured
                         ? `目标：${activeSub2ApiProfile.name} · ${sub2apiSettings.baseUrl}（${sub2apiSettings.groupIds.length ? `${sub2apiSettings.groupIds.length} 个号池` : "默认号池"}），仅对本次新建账号生效`
@@ -2762,7 +2762,7 @@ function AutoUploadBadge({ job }) {
   if (job.autoUploadStatus === "uploaded") {
     return (
       <span className="auto-upload-pill uploaded" title={job.autoUploadedAt ? `上传于 ${formatDateTime(job.autoUploadedAt)}` : ""}>
-        <UploadCloud size={10} />已自动上传
+        <UploadCloud size={10} />已上传
       </span>
     );
   }
@@ -2776,7 +2776,7 @@ function AutoUploadBadge({ job }) {
   if (job.autoUploadSub2Api || job.autoUploadStatus === "pending") {
     return (
       <span className="auto-upload-pill pending">
-        <UploadCloud size={10} />自动上传
+        <UploadCloud size={10} />{job.autoUploadWaiting ? "等待批量上传" : "自动上传"}
       </span>
     );
   }

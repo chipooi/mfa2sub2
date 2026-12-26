@@ -22,6 +22,8 @@ const interruptedTotpEmail = "restore-totp@example.com";
 const staleFreeId = "55555555-5555-4555-8555-555555555555";
 const staleFreeDir = path.join(outputRoot, staleFreeId);
 const staleFreeEmail = "always-free@example.com";
+const interruptedUploadId = "66666666-6666-4666-8666-666666666666";
+const interruptedUploadEmail = "restore-upload@example.com";
 const sixHoursAgoIso = new Date(Date.now() - 6 * 60 * 60_000).toISOString();
 const restoredOperationAt = "2026-08-12T08:30:00.000Z";
 const port = await findAvailablePort();
@@ -36,7 +38,7 @@ const sub2api = http.createServer((req, res) => {
     return;
   }
   if (req.method === "GET" && req.url?.startsWith("/api/v1/admin/accounts?")) {
-    resolveMonitorRequest();
+    if (new URL(req.url, sub2apiUrl).searchParams.has("status")) resolveMonitorRequest();
     return;
   }
   res.writeHead(404).end();
@@ -116,6 +118,23 @@ await fs.writeFile(path.join(staleFreeDir, "job-meta.json"), `${JSON.stringify({
   updated_at: sixHoursAgoIso,
   plan_type: "business",
 }, null, 2)}\n`);
+const interruptedUploadDir = path.join(outputRoot, interruptedUploadId);
+await fs.mkdir(interruptedUploadDir, { recursive: true });
+await fs.writeFile(path.join(interruptedUploadDir, "sub2api-import-oauth.json"), `${JSON.stringify({
+  type: "sub2api-data",
+  version: 1,
+  accounts: [{ name: `oauth---${interruptedUploadEmail}`, credentials: { email: interruptedUploadEmail }, extra: {} }],
+}, null, 2)}\n`);
+await fs.writeFile(path.join(interruptedUploadDir, "job-meta.json"), `${JSON.stringify({
+  version: 1,
+  email: interruptedUploadEmail,
+  status: "completed",
+  prompt: "授权完成，等同批账号登录完后一起上传到 Sub2API",
+  result_saved: true,
+  auto_upload_status: "pending",
+  created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
+}, null, 2)}\n`);
 const interruptedTotpDir = path.join(outputRoot, interruptedTotpId);
 await fs.mkdir(interruptedTotpDir, { recursive: true });
 await fs.writeFile(path.join(interruptedTotpDir, "login-checkpoint.json"), `${JSON.stringify({
@@ -157,6 +176,7 @@ const child = spawn(process.execPath, [
     ONBOARDING_PROTOCOL_SCRIPT: path.join(projectRoot, "test", "mock-protocol-login.mjs"),
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(tempRoot, "credentials"),
     TOSUB2_TLS_PROFILE: "chrome142",
+    SUB2API_AUTO_UPLOAD_MAX_WAIT_MS: "500",
   },
   stdio: ["ignore", "pipe", "pipe"],
   windowsHide: true,
@@ -204,6 +224,12 @@ try {
   assert.match(recoveredTotp.prompt, /已恢复成功激活的 2FA 密钥/);
   await assert.rejects(fs.access(path.join(interruptedTotpDir, "totp-setup-result.json")));
 
+  const interruptedUpload = page.jobs.find((job) => job.id === interruptedUploadId);
+  assert.equal(interruptedUpload.status, "completed");
+  assert.equal(interruptedUpload.autoUploadStatus, "failed", "重启前还没上传的账号应显示为上传失败，方便重新上传");
+  assert.match(interruptedUpload.autoUploadError, /服务重启中断了自动上传/);
+  assert.doesNotMatch(interruptedUpload.prompt, /等同批账号/);
+
   const staleFreeRestored = page.jobs.find((job) => job.id === staleFreeId);
   assert.ok(staleFreeRestored);
   const staleReloginResponse = await fetch(`${baseUrl}/api/jobs/${staleFreeId}/relogin`, {
@@ -238,6 +264,21 @@ try {
   const created = await createResponse.json();
   await waitForJob(headers, created.job.id, (job) => job.status === "mfa_otp");
 
+  // 同批账号一直没登录完时，已完成的账号到最长等待时间后先上传；关闭服务时上传中断应记为失败
+  const stuckBatchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      text: "login-hang@example.com----pass-123\nmax-wait@example.com----pass-123",
+      autoUploadSub2Api: true,
+      sub2apiConfig: { baseUrl: sub2apiUrl, adminApiKey: "shutdown-test-key" },
+    }),
+  });
+  assert.equal(stuckBatchResponse.status, 201);
+  const stuckBatch = await stuckBatchResponse.json();
+  const maxWaitJob = stuckBatch.jobs.find((job) => job.email === "max-wait@example.com");
+  await waitForJob(headers, maxWaitJob.id, (job) => job.autoUploadStatus === "uploading");
+
   const monitorConfigResponse = await fetch(`${baseUrl}/api/sub2api/monitor`, {
     method: "POST",
     headers,
@@ -258,6 +299,8 @@ try {
   assert.ok(exit, "console did not exit after SIGTERM");
   assert.equal(exit.code, 0, logs);
   assert.ok(Date.now() - shutdownStartedAt < 5_000, "shutdown should abort the pending Sub2API monitor request");
+  const maxWaitMetadata = JSON.parse(await fs.readFile(path.join(outputRoot, maxWaitJob.id, "job-meta.json"), "utf8"));
+  assert.equal(maxWaitMetadata.auto_upload_status, "failed");
   const metadata = JSON.parse(await fs.readFile(path.join(outputRoot, created.job.id, "job-meta.json"), "utf8"));
   assert.equal(metadata.status, "canceled");
   assert.equal(metadata.prompt, "流程已取消");

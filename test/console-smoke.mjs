@@ -21,6 +21,10 @@ const uploadedAccountsByEmail = new Map();
 const mailCodeMock = createMailCodeMock();
 let remoteErrorAccounts = [];
 const accountSearchFailures = new Map();
+const accountCreateFailures = new Set();
+const accountLookups = { list: 0, search: 0 };
+let batchCreateSizes = [];
+let rateLimitedRequests = 0;
 let mockSub2ApiProxies = [
   { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" },
 ];
@@ -78,22 +82,34 @@ const sub2api = http.createServer(async (req, res) => {
     res.end(JSON.stringify(mockSub2ApiProxies));
     return;
   }
+  if (rateLimitedRequests > 0 && req.url?.startsWith("/api/v1/admin/accounts")) {
+    rateLimitedRequests -= 1;
+    res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
+    res.end(JSON.stringify({ code: 429, message: "Too many requests, please slow down and try again later" }));
+    return;
+  }
   if (req.method === "POST" && req.url === "/api/v1/admin/accounts/batch") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     uploadedAccounts = body.accounts || [];
-    for (const account of uploadedAccounts) {
+    batchCreateSizes.push(uploadedAccounts.length);
+    const results = uploadedAccounts.map((account) => {
       const email = String(account?.credentials?.email || account?.extra?.email || "").trim().toLowerCase();
+      if (accountCreateFailures.has(email)) return { name: account.name, success: false, error: "account create rejected" };
       if (email) uploadedAccountsByEmail.set(email, account);
-    }
+      return { name: account.name, id: 1, success: true };
+    });
+    const failed = results.filter((item) => !item.success).length;
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ success: uploadedAccounts.length, failed: 0, results: [] }));
+    res.end(JSON.stringify({ code: 0, message: "success", data: { success: results.length - failed, failed, results } }));
     return;
   }
   if (req.method === "GET" && req.url?.startsWith("/api/v1/admin/accounts?")) {
     const requestUrl = new URL(req.url, sub2apiUrl);
     const status = requestUrl.searchParams.get("status");
+    if (requestUrl.searchParams.has("search")) accountLookups.search += 1;
+    else if (!status) accountLookups.list += 1;
     const searchFailure = accountSearchFailures.get(requestUrl.searchParams.get("search"));
     if (searchFailure) {
       res.writeHead(searchFailure === "malformed" ? 200 : 500, { "content-type": "application/json" });
@@ -1165,6 +1181,92 @@ try {
   assert.equal(updatedRemoteAccounts.size, 0);
   accountSearchFailures.clear();
   remoteErrorAccounts = [];
+
+  // 自动上传失败后，手动上传成功应变回已上传，并离开失败列表
+  const failedListIds = async () => {
+    const response = await fetch(`${baseUrl}/api/jobs?statusFilter=failed`, { headers });
+    return (await response.json()).jobs.map((item) => item.id);
+  };
+  const readJob = (id, email) => waitForJob(headers, id, () => true, email);
+  assert.ok((await failedListIds()).includes(autoUploadNewJob.id));
+  accountCreateFailures.add("auto-upload-new@example.com");
+  const rejectedManualUpload = await manualSyncUpload([autoUploadNewJob.id, profileJob.id]);
+  assert.deepEqual([rejectedManualUpload.body.uploaded, rejectedManualUpload.body.failed], [1, 1], "单个账号新建失败不应算作成功");
+  assert.match(rejectedManualUpload.body.result.results[0].error, /account create rejected/);
+  assert.equal((await readJob(autoUploadNewJob.id, "auto-upload-new@example.com")).autoUploadStatus, "failed");
+  assert.equal((await readJob(profileJob.id, "account-profile@example.com")).autoUploadStatus, "uploaded");
+  accountCreateFailures.clear();
+  assert.equal((await manualSyncUpload([autoUploadNewJob.id])).body.uploaded, 1);
+  const manuallyUploadedJob = await readJob(autoUploadNewJob.id, "auto-upload-new@example.com");
+  assert.deepEqual(
+    [manuallyUploadedJob.autoUploadStatus, manuallyUploadedJob.autoUploadError, manuallyUploadedJob.prompt],
+    ["uploaded", null, "授权完成，已手动上传到 Sub2API"],
+  );
+  assert.ok(manuallyUploadedJob.autoUploadedAt);
+  assert.equal((await failedListIds()).includes(autoUploadNewJob.id), false, "手动上传成功后不应留在失败列表");
+  const manualUploadMeta = JSON.parse(await fs.readFile(path.join(outputRoot, autoUploadNewJob.id, "job-meta.json"), "utf8"));
+  assert.deepEqual([manualUploadMeta.auto_upload_status, manualUploadMeta.auto_upload_error], ["uploaded", null]);
+
+  // 批量自动上传：等同批账号都登录完，只读一次列表、只发一个新建请求；遇到 429 时等待后重试
+  const batchUploadEmail = (name) => `${name}@example.com`;
+  const slowBatchEmail = batchUploadEmail("slow-login-batch");
+  const batchUploadEmails = [
+    ...Array.from({ length: 6 }, (_, index) => batchUploadEmail(`batch-upload-${index + 1}`)),
+    slowBatchEmail,
+  ];
+  remoteErrorAccounts = [{
+    id: 903,
+    platform: "openai",
+    status: "active",
+    group_ids: [7],
+    credentials: { email: batchUploadEmails[1], access_token: "old-token" },
+    extra: {},
+  }];
+  updatedRemoteAccounts.clear();
+  uploadedAccounts = [];
+  batchCreateSizes = [];
+  accountLookups.list = 0;
+  accountLookups.search = 0;
+  accountCreateFailures.add(batchUploadEmails[2]);
+  const batchUploadResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      text: [
+        ...batchUploadEmails.map((email) => `${email}----pass-123----JBSWY3DPEHPK3PXP`),
+        "batch-mfa-prompt@example.com----pass-123",
+      ].join("\n"),
+      autoUploadSub2Api: true,
+      sub2apiConfig: { baseUrl: sub2apiUrl, adminApiKey: "test-admin-key", groupIds: ["7"] },
+    }),
+  });
+  const batchUploadJobs = (await batchUploadResponse.json()).jobs;
+  assert.equal(batchUploadJobs.length, 8);
+  const batchJobByEmail = new Map(batchUploadJobs.map((item) => [item.email, item]));
+  const batchJob = (email, predicate) => waitForJob(headers, batchJobByEmail.get(email).id, predicate, email);
+  rateLimitedRequests = 2;
+  const waitingUploadJob = await batchJob(batchUploadEmails[0], (value) => value.autoUploadWaiting);
+  assert.match(waitingUploadJob.prompt, /等同批账号登录完后一起上传/);
+  assert.equal(batchCreateSizes.length, 0, "同批账号还在登录时不应开始上传");
+  await batchJob("batch-mfa-prompt@example.com", (value) => value.status === "mfa_otp");
+  for (const email of batchUploadEmails) {
+    const expected = email === batchUploadEmails[2] ? "failed" : "uploaded";
+    await batchJob(email, (value) => value.status === "completed" && value.autoUploadStatus === expected);
+  }
+  assert.deepEqual(batchCreateSizes, [6], "同批新账号应合并成一个新建请求，等待输入的账号不应挡住上传");
+  assert.deepEqual([accountLookups.list, accountLookups.search], [1, 0], "批量上传只应读取一次账号列表");
+  assert.equal(rateLimitedRequests, 0, "遇到 429 后应自动重试");
+  assert.ok(updatedRemoteAccounts.has(903), "已有账号应更新而不是新建");
+  assert.match((await batchJob(batchUploadEmails[1], () => true)).prompt, /已自动更新到 Sub2API/);
+  assert.match((await batchJob(batchUploadEmails[2], () => true)).autoUploadError, /account create rejected/);
+  accountCreateFailures.clear();
+  remoteErrorAccounts = [];
+  const deleteBatchUploadResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: batchUploadJobs.map((item) => item.id) }),
+  });
+  assert.equal(deleteBatchUploadResponse.status, 200, await deleteBatchUploadResponse.text());
   updatedRemoteAccounts.clear();
   clearedRemoteAccountIds.clear();
   scheduledRemoteAccounts.clear();

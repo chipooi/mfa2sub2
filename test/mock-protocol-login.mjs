@@ -259,7 +259,10 @@ try {
     return;
   }
 
-  if (args.email === "mfa-prompt@example.com") {
+  if (args.email === "login-hang@example.com") await new Promise((resolve) => setTimeout(resolve, 60_000));
+  if (args.email === "slow-login-batch@example.com") await new Promise((resolve) => setTimeout(resolve, 2_000));
+
+  if (["mfa-prompt@example.com", "batch-mfa-prompt@example.com"].includes(args.email)) {
     process.stdout.write("[mfa] TOTP 2FA challenge reached.\n2FA OTP (6 digits, q=quit): ");
     await rl.question("");
     await writeCompleted(args.sub2apiOut, args.email, "mfa-login");
