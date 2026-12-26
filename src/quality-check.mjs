@@ -37,7 +37,8 @@ export function isTestableAccessToken(token) {
   return ACCESS_TOKEN_PATTERN.test(String(token || ""));
 }
 
-// check() 返回 { status, reason }：status 为 "full"（满血）、"degraded"（降智）或 null（没测出来）。
+// check() 返回 { status, reason, kind }：status 为 "full"（满血）、"degraded"（降智）或 null（没测出来）。
+// 没测出来时 kind 可能是 "limited"（限流或额度用完）或 "expired"（访问令牌失效）。
 export function createQualityChecker({
   baseUrl = "https://chatgpt.com",
   model = DEFAULT_MODEL,
@@ -75,10 +76,20 @@ export function createQualityChecker({
     }
   }
 
-  async function probe(account, { instructions, audio }, judge) {
+  // 代理连不上时先换代理；没有可换的才隔一会儿用原代理重试。account.proxyUrl 始终是当前占用的代理。
+  async function probe(account, { instructions, audio }, judge, { urgent, switchProxy }) {
     let result;
+    let switched = 0;
     for (let retry = 0; retry <= MAX_RETRIES; retry += 1) {
-      if (retry) await sleep(retryDelayMs * 2 ** (retry - 1), undefined, { signal: shutdown.signal }).catch(() => {});
+      const nextProxyUrl = retry && result.kind === "network" ? await switchProxy?.() : null;
+      if (nextProxyUrl) {
+        switched += 1;
+        releaseProxy(account.proxyUrl);
+        account.proxyUrl = nextProxyUrl;
+        await acquireProxy(nextProxyUrl, urgent);
+      } else if (retry) {
+        await sleep(retryDelayMs * 2 ** (retry - 1), undefined, { signal: shutdown.signal }).catch(() => {});
+      }
       if (shutdown.signal.aborted) return { status: null, reason: "服务正在关闭" };
       const response = await requestWithCurl(curlCommand, endpoint, account, {
         model,
@@ -91,26 +102,30 @@ export function createQualityChecker({
         store: false,
       }, shutdown.signal);
       if (response.fatal) return { status: null, reason: response.fatal };
-      result = response.networkError ? { status: null, reason: response.networkError } : judge(response, model);
-      if (result.status) return result;
+      result = response.networkError
+        ? { status: null, kind: "network", reason: response.networkError }
+        : judge(response, model);
+      // 令牌失效重试也没用，要重新登录。
+      if (result.status || result.kind === "expired") return result;
     }
-    return { status: null, reason: `${result.reason}，已重试 ${MAX_RETRIES} 次` };
+    return { ...result, reason: `${result.reason}，已${switched ? `换 ${switched} 个代理` : ""}重试 ${MAX_RETRIES} 次` };
   }
 
   return {
-    async check({ accessToken, accountId = "", proxyUrl = "" }, { urgent = false } = {}) {
+    // switchProxy() 返回下一个可用的代理地址，没有时返回 null。
+    async check({ accessToken, accountId = "", proxyUrl = "" }, { urgent = false, switchProxy = null } = {}) {
       if (!isTestableAccessToken(accessToken)) return { status: null, reason: "导入文件里没有可用的访问令牌" };
       if (!proxyUrl) return { status: null, reason: "账号没有配置代理，不会用本机网络测试" };
       const account = { accessToken, accountId, proxyUrl };
       await acquireProxy(proxyUrl, urgent);
       try {
-        const first = await probe(account, SILENT_PROBE, judgeSilentProbe);
+        const first = await probe(account, SILENT_PROBE, judgeSilentProbe, { urgent, switchProxy });
         if (first.status !== "degraded") return first;
         // 复验没有结论时，仍以第一次的结果为准。
-        const second = await probe(account, BEEP_PROBE, judgeBeepProbe);
+        const second = await probe(account, BEEP_PROBE, judgeBeepProbe, { urgent, switchProxy });
         return second.status ? second : first;
       } finally {
-        releaseProxy(proxyUrl);
+        releaseProxy(account.proxyUrl);
       }
     },
     close() {
@@ -139,9 +154,9 @@ function judgeBeepProbe(response, model) {
 // 请求没有正常完成时说明原因，不能把限流、令牌失效或网络错误算成降智。
 function judgeFailure({ status, body, completed, failure }, model) {
   const text = body.toLowerCase();
-  if (status === 401) return { status: null, reason: "访问令牌已失效，重新登录后再测" };
+  if (status === 401) return { status: null, kind: "expired", reason: "访问令牌已失效，需要重新登录" };
   if (status === 429 || /usage_limit_reached|rate_limit_exceeded/.test(failure ? text : "")) {
-    return { status: null, reason: "账号额度已用完或被限流，稍后再测" };
+    return { status: null, kind: "limited", reason: "账号额度已用完或被限流，稍后再测" };
   }
   if ([402, 403].includes(status) && /deactivated|subscription/.test(text)) {
     return { status: null, reason: "工作区已停用或订阅已失效" };

@@ -1189,6 +1189,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .auto-upload-pill.failed { color: var(--danger-bright); background: var(--danger-soft); border: 1px solid var(--danger-border); }
 
 /* 智商测试结果：实心大标签，固定在账号栏右侧，整列对齐 */
+.quality-badges { flex: 0 0 auto; display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.quality-badges .unknown { padding: 2px 8px; justify-content: center; }
 .quality-badge {
   flex: 0 0 auto;
   padding: 6px 12px;

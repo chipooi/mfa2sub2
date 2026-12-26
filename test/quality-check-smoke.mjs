@@ -65,7 +65,7 @@ const cases = [
   ["复验时恢复正常", ({ kind }) => (kind === "beep" ? { headers: SAFETY, body: streamReply("BEEP") } : degraded({ kind })), "full", 2],
   ["复验失败时保留第一次结果", ({ kind }) => (kind === "beep" ? { status: 429, body: errorBody({ code: "usage_limit_reached" }) } : degraded({ kind })), "degraded", 5],
   ["不支持音频", () => ({ status: 400, body: errorBody({ message: "Audio input is not supported" }) }), "degraded", 2],
-  ["令牌失效", () => ({ status: 401, body: errorBody({ code: "token_expired" }) }), null, 4, /重新登录后再测/],
+  ["令牌失效", () => ({ status: 401, body: errorBody({ code: "token_expired" }) }), null, 1, /需要重新登录$/],
   ["限流", () => ({ status: 429, body: errorBody({ code: "usage_limit_reached" }) }), null, 4, /限流/],
   ["工作区停用", () => ({ status: 403, body: errorBody({ code: "workspace_deactivated" }) }), null, 4, /停用/],
   ["没有模型权限", () => ({ status: 400, body: errorBody({ code: "model_not_found" }) }), null, 4, /gpt-6\.3-astra/],
@@ -85,12 +85,28 @@ await Promise.all(cases.map(async ([name, reply, status, requestCount, reason], 
   assert.equal(requestsFor(email).length, requestCount, `${name}：请求次数`);
   assert.deepEqual([requestsFor(email)[0].model, requestsFor(email)[0].accountId], ["gpt-6.3-astra", `account-${index}`]);
 }));
-const deadProxy = await checker.check({ accessToken: tokenFor("case-0@example.com"), proxyUrl: "socks5h://user:secret-proxy-pass@127.0.0.1:1" });
-assert.deepEqual(deadProxy, { status: null, reason: "代理连接失败，已重试 3 次" }, "代理故障不能算降智，也不能改用本机网络");
+const DEAD_PROXY = "socks5h://user:secret-proxy-pass@127.0.0.1:1";
+const deadProxy = await checker.check({ accessToken: tokenFor("case-0@example.com"), proxyUrl: DEAD_PROXY });
+assert.deepEqual(deadProxy, { status: null, kind: "network", reason: "代理连接失败，已重试 3 次" }, "代理故障不能算降智，也不能改用本机网络");
 assert.equal(requestsFor("case-0@example.com").length, 1);
+// 连不上时换下一个代理；都连不上时最多换 3 次
+const spareProxies = [DEAD_PROXY, proxyFor("spare")];
+const switched = await checker.check(
+  { accessToken: tokenFor("case-0@example.com"), proxyUrl: DEAD_PROXY },
+  { switchProxy: async () => spareProxies.shift() },
+);
+assert.deepEqual([switched.status, lastProxyOf("case-0@example.com")], ["full", "spare"]);
+let switchCount = 0;
+const allDead = await checker.check(
+  { accessToken: tokenFor("case-0@example.com"), proxyUrl: DEAD_PROXY },
+  { switchProxy: async () => { switchCount += 1; return DEAD_PROXY; } },
+);
+assert.deepEqual([allDead.reason, switchCount], ["代理连接失败，已换 3 个代理重试 3 次", 3]);
+upstreamReplies.set("limited@example.com", () => ({ status: 429, body: errorBody({ code: "usage_limit_reached" }) }));
+assert.equal((await checker.check({ accessToken: tokenFor("limited@example.com"), proxyUrl: proxyFor("limited") })).kind, "limited");
 assert.equal((await checker.check({ accessToken: "not-a-token" })).status, null);
 assert.match((await checker.check({ accessToken: tokenFor("case-0@example.com") })).reason, /没有配置代理/);
-assert.equal(requestsFor("case-0@example.com").length, 1, "没有代理时不能用本机网络测试");
+assert.equal(requestsFor("case-0@example.com").length, 2, "没有代理时不能用本机网络测试");
 assert.match((await createQualityChecker({ curlCommand: "tosub2-missing-curl" }).check({ accessToken: tokenFor("x"), proxyUrl: proxyFor("x") })).reason, /curl/);
 
 // 同一个代理一次只测一个账号，不同代理同时测
@@ -121,6 +137,12 @@ const sub2api = await listen(async (req, res) => {
     data = { items, total: items.length, page: 1, page_size: 100, pages: 1 };
   } else if (req.method === "PUT") {
     remoteUpdates.push(pathname);
+  } else if (req.method === "GET" && pathname === "/api/v1/admin/proxies/all") {
+    const { port } = new URL(upstream.url);
+    data = [
+      { id: 1, name: "dead", protocol: "http", host: "127.0.0.1", port: 1, status: "active" },
+      { id: 2, name: "alive", protocol: "http", host: "127.0.0.1", port: Number(port), username: "pool-alive", password: "pass", status: "active" },
+    ];
   }
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ code: 0, message: "success", data }));
@@ -131,6 +153,9 @@ const FULL = "quality-full@example.com";
 const DEGRADED = "quality-degraded@example.com";
 const UNKNOWN = "quality-unknown@example.com";
 const FREE = "quality-free@example.com";
+const BECOMES_FREE = "quality-becomes-free@example.com";
+const LOGIN_FAILS = "quality-login-fails@example.com";
+const DEAD_POOL = "quality-dead-pool@example.com";
 const freeId = "11111111-1111-4111-8111-111111111111";
 const BUSY_FREE = "login-hang-free@example.com";
 const busyFreeId = "22222222-2222-4222-8222-222222222222";
@@ -196,7 +221,8 @@ try {
   assert.equal((await findJob(FULL)).quality, "full");
   const unknownJob = await findJob(UNKNOWN);
   assert.equal(unknownJob.quality, "untested");
-  assert.match(unknownJob.qualityError, /重新登录后再测/);
+  assert.match(unknownJob.qualityError, /需要重新登录/);
+  assert.deepEqual([unknownJob.attempt, requestsFor(UNKNOWN).length], [1, 1], "刚登录完就失效时不自动重登，避免反复登录");
   assert.equal((await findJob(FREE)).quality, null);
 
   // 每次登录都会换会话编号，测试必须用登录时那个会话，而不是账号配置里的原始代理。
@@ -239,11 +265,50 @@ try {
   upstreamReplies.set(FULL, full);
   upstreamReplies.set(DEGRADED, full);
   assert.deepEqual(await api("/api/jobs/quality-check", {}), { started: 3, skippedFree: 2, skipped: 0 });
-  await waitFor("一键测试完成", async () => (await api("/api/jobs")).stats.qualityChecking === 0);
+  await waitFor("一键测试完成", async () => (await api("/api/jobs")).stats.qualityChecking === 0
+    && (await findJob(UNKNOWN)).attempt === 2 && (await findJob(UNKNOWN)).autoUploadStatus === "uploaded");
   assert.deepEqual((await emailsIn("full")).sort(), [DEGRADED, FULL]);
   const recovered = await findJob(DEGRADED);
   assert.deepEqual([recovered.autoUploadStatus, recovered.autoUploadError], ["idle", null]);
   assert.equal(requestsFor(FREE).length, 0, "free 账号不应发起测试");
+
+  // 令牌失效：重新登录一次再测，仍失效就不再重登；恢复后标记并更新到 Sub2API。
+  const stillExpired = await findJob(UNKNOWN);
+  assert.deepEqual([stillExpired.attempt, stillExpired.quality], [2, "untested"]);
+  assert.match(stillExpired.qualityError, /需要重新登录/);
+  created.length = 0;
+  let expiredReplies = 1;
+  upstreamReplies.set(UNKNOWN, () => (expiredReplies-- > 0 ? { status: 401, body: "" } : full()));
+  await api("/api/jobs/quality-check", { emails: [UNKNOWN] });
+  await waitFor("重登后测出满血并上传", async () => (await findJob(UNKNOWN)).quality === "full" && created.includes(UNKNOWN));
+  assert.equal((await findJob(UNKNOWN)).attempt, 3);
+
+  // 重登后变成 free 或登录失败的，不再处理。
+  for (const email of [BECOMES_FREE, LOGIN_FAILS]) upstreamReplies.set(email, full);
+  await api("/api/jobs/batch", {
+    text: `${BECOMES_FREE}----saved-test-password\n${LOGIN_FAILS}----saved-test-password`,
+    proxyUrl: proxyFor("console-sid-template"),
+  });
+  await waitFor("付费账号登录并测试完", async () => (await findJob(BECOMES_FREE)).quality === "full" && (await findJob(LOGIN_FAILS)).quality === "full");
+  for (const email of [BECOMES_FREE, LOGIN_FAILS]) upstreamReplies.set(email, () => ({ status: 401, body: "" }));
+  await api("/api/jobs/quality-check", { emails: [BECOMES_FREE, LOGIN_FAILS] });
+  await waitFor("重登结束", async () => (await findJob(BECOMES_FREE)).planType === "free" && (await findJob(LOGIN_FAILS)).status === "failed");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual([(await findJob(BECOMES_FREE)).attempt, (await findJob(LOGIN_FAILS)).attempt], [2, 2], "异常后不应再次登录");
+  assert.deepEqual([requestsFor(BECOMES_FREE).length, requestsFor(LOGIN_FAILS).length], [2, 2], "异常后不应再测试");
+  const abnormalIds = [(await findJob(BECOMES_FREE)).id, (await findJob(LOGIN_FAILS)).id];
+
+  // 账号绑定的代理连不上时，换用代理池里的其他代理测试，绑定关系不变。
+  upstreamReplies.set(DEAD_POOL, full);
+  await api("/api/jobs/batch", {
+    text: `${DEAD_POOL}----saved-test-password`,
+    autoUploadSub2Api: true,
+    sub2apiConfig: { ...sub2apiConfig, proxyPoolMode: "selected", proxyIds: [1, 2], useProxyPoolForLogin: true },
+  });
+  await waitFor("换代理后测出满血", async () => (await findJob(DEAD_POOL)).quality === "full");
+  assert.deepEqual([lastProxyOf(DEAD_POOL), (await findJob(DEAD_POOL)).sub2apiProxyId], ["pool-alive", 1]);
+  await waitFor("上传完成", async () => (await findJob(DEAD_POOL)).autoUploadStatus === "uploaded");
+  await api("/api/jobs/delete-batch", { ids: [...abnormalIds, (await findJob(DEAD_POOL)).id] });
 
   // 只测当前筛选结果或选中的账号；降智账号仍可手动上传。
   upstreamReplies.set(DEGRADED, degraded);
@@ -258,9 +323,9 @@ try {
   upstreamReplies.set(DEGRADED, () => ({ status: 429, body: errorBody({ code: "usage_limit_reached" }) }));
   await api("/api/jobs/quality-check", { ids: [degradedJob.id] });
   await waitFor("记录没测出来的原因", async () => (await findJob(DEGRADED)).qualityError);
-  assert.equal((await findJob(DEGRADED)).quality, "degraded");
+  assert.deepEqual([(await findJob(DEGRADED)).quality, (await findJob(DEGRADED)).qualityLimited], ["degraded", true]);
   const metadata = JSON.parse(await fs.readFile(path.join(outputRoot, degradedJob.id, "job-meta.json"), "utf8"));
-  assert.deepEqual([metadata.quality_status, /限流/.test(metadata.quality_error)], ["degraded", true]);
+  assert.deepEqual([metadata.quality_status, metadata.quality_limited], ["degraded", true]);
 
   // 一键清理 free：遵守当前搜索范围，不删付费账号和正在登录的 free 账号。
   assert.equal((await api("/api/jobs")).filterCounts.deletableFree, 2);

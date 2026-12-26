@@ -130,6 +130,7 @@ let sub2ApiMonitorConfigs = [];
 let latestSub2ApiUploadConfig = null;
 const sub2ApiProxyCursors = new Map();
 const sub2ApiProxyCatalog = new Map();
+let qualityProxyPool = null;
 const sub2ApiProxyPausedUntil = new Map();
 let proxyCursorWritePromise = Promise.resolve();
 let sub2ApiMonitorTimer = null;
@@ -587,7 +588,11 @@ async function handleApi(req, res, requestUrl) {
     const selected = Array.isArray(body.ids) ? resolveSelectedJobs(body.ids) : listUniqueJobs().filter(createAuthJobFilter(body));
     const targets = selected.filter(canCheckQuality);
     if (!targets.length) throw httpError(409, "没有可以测试的账号：free 和未登录完成的账号不需要测试");
-    for (const job of targets) void checkJobQuality(job);
+    for (const job of targets) {
+      void checkJobQualityOrRelogin(job).catch((error) => {
+        console.error(`[quality] ${job.email} 重新登录出错：${String(error?.message || error)}`);
+      });
+    }
     const free = selected.filter((job) => isFreePlanType(job.planType)).length;
     sendJson(res, 200, { started: targets.length, skippedFree: free, skipped: selected.length - targets.length - free });
     return;
@@ -4505,10 +4510,64 @@ async function measureJobQuality(job, options) {
       accessToken: credentials?.access_token,
       accountId: credentials?.chatgpt_account_id,
       proxyUrl,
-    }, options);
+    }, { ...options, switchProxy: createQualityProxySwitcher(job) });
   } catch (error) {
     return { status: null, reason: String(error?.message || error).slice(0, 200) };
   }
+}
+
+// 一批账号同时测试时，一分钟内共用一次代理池读取结果。
+function loadQualityProxyPool(job) {
+  const config = loginProxyPoolConfig(job);
+  if (!config?.useProxyPoolForLogin || config.proxyPoolMode === "none") return config;
+  const key = `${config.baseUrl}|${config.proxyPoolMode}`;
+  if (qualityProxyPool?.key !== key || Date.now() - qualityProxyPool.loadedAt > 60_000) {
+    qualityProxyPool = {
+      key,
+      loadedAt: Date.now(),
+      promise: refreshSub2ApiConfigProxyPool(config, { resolveCredentials: true }).then((refreshed) => refreshed.config),
+    };
+  }
+  return qualityProxyPool.promise;
+}
+
+// 代理连不上时依次换用代理池里的其他代理；只用于这次测试，不改账号绑定的代理。
+function createQualityProxySwitcher(job) {
+  const current = { sub2apiProxyId: job.sub2apiProxyId, proxyCheckFailedIds: new Set() };
+  // 登录时的代理和现在绑定的不是同一个时，不能把故障算到绑定的代理头上。
+  let isBoundProxy = !job.loginProxyUrl || job.loginProxyUrl === job.proxyUrl;
+  return async () => {
+    if (!(current.sub2apiProxyId > 0)) return null;
+    const config = await loadQualityProxyPool(job);
+    if (!config?.useProxyPoolForLogin) return null;
+    if (isBoundProxy) pauseSub2ApiProxy(config, current.sub2apiProxyId);
+    isBoundProxy = true;
+    current.proxyCheckFailedIds.add(current.sub2apiProxyId);
+    const next = pickSub2ApiFailoverProxy(config, current);
+    if (!next?.proxyUrl) return null;
+    current.sub2apiProxyId = next.id;
+    appendJobLog(job, `[quality] 代理连接失败，已换用 ${next.label} (#${next.id}) 继续测试。\n`);
+    return next.proxyUrl;
+  };
+}
+
+// 令牌失效的账号重新登录一次，登录完成后会自动再测。
+// 重登后是 free、登录不了或令牌仍然无效的，都不再处理。
+async function checkJobQualityOrRelogin(job) {
+  const { attempt } = job;
+  const result = await checkJobQuality(job);
+  if (result?.kind !== "expired") return;
+  const config = await loadQualityProxyPool(job);
+  await withEmailJobLock(job.email, async () => {
+    if (
+      shuttingDown || job.deleted || job.attempt !== attempt || !canCheckQuality(job)
+      || job.autoRepairOperation || isAutoUploadReady(job) || job.autoUploadStatus === "uploading"
+    ) return;
+    // 已经在 Sub2API 里的账号，用新令牌更新过去。
+    await forceReloginJob(job, job.autoUploadedAt ? { autoUploadSub2Api: true, sub2apiConfig: config } : {});
+    appendJobLog(job, "[quality] 访问令牌已失效，正在重新登录，完成后自动再测智商。\n");
+    await saveJobMetadata(job);
+  });
 }
 
 // 没测出来时保留上一次的标记，只记录原因。
@@ -4517,18 +4576,21 @@ function checkJobQuality(job, options) {
   if (job.qualityCheck?.attempt === attempt) return job.qualityCheck.promise;
   const check = { attempt };
   check.promise = (async () => {
-    const { status, reason } = await measureJobQuality(job, options);
+    const result = await measureJobQuality(job, options);
+    const { status, reason } = result;
     // 测试期间账号被删除或重新登录过，这次的结果已经过时。
     if (shuttingDown || job.deleted || job.attempt !== attempt) return;
     job.qualityError = status ? null : reason;
+    job.qualityLimited = result.kind === "limited";
     if (status) {
       job.qualityStatus = status;
       job.qualityReason = reason;
       job.qualityCheckedAt = new Date().toISOString();
       syncUploadStatusWithQuality(job);
     }
-    appendJobLog(job, `[quality] 智商测试：${status === "full" ? "满血" : status === "degraded" ? "降智" : "未测出"}（${reason}）。\n`);
+    appendJobLog(job, `[quality] 智商测试：${status === "full" ? "满血" : status === "degraded" ? "降智" : job.qualityLimited ? "限流" : "未测出"}（${reason}）。\n`);
     await saveJobMetadata(job);
+    return result;
   })().catch((error) => {
     console.error(`[quality] ${job.email} 保存测试结果出错：${String(error?.message || error)}`);
   }).finally(() => {
@@ -4831,6 +4893,7 @@ function publicJob(job) {
     qualityChecking: Boolean(job.qualityCheck),
     qualityReason: job.qualityReason || null,
     qualityError: job.qualityError || null,
+    qualityLimited: Boolean(job.qualityLimited),
     qualityCheckedAt: job.qualityCheckedAt || null,
     attempt: job.attempt,
     queuePosition: job.status === "queued" ? getQueuePosition(job) : 0,
@@ -5680,6 +5743,8 @@ function restoredQualityState(metadata = {}) {
     qualityStatus: ["full", "degraded"].includes(metadata.quality_status) ? metadata.quality_status : null,
     qualityReason: metadata.quality_reason || null,
     qualityError: metadata.quality_error || null,
+    // 旧记录没有单独的限流标记，从原因里识别。
+    qualityLimited: metadata.quality_limited ?? /限流/.test(metadata.quality_error || ""),
     qualityCheckedAt: metadata.quality_checked_at || null,
     qualityCheck: null,
     uploadPendingAttempt: null,
@@ -6305,6 +6370,7 @@ async function saveJobMetadata(job) {
         quality_status: job.qualityStatus || null,
         quality_reason: job.qualityReason || null,
         quality_error: job.qualityError || null,
+        quality_limited: Boolean(job.qualityLimited),
         quality_checked_at: job.qualityCheckedAt || null,
         sub2api_proxy_id: Number(job.sub2apiProxyId || 0) || 0,
         sub2api_proxy_label: job.sub2apiProxyLabel || null,

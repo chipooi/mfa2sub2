@@ -1103,7 +1103,7 @@ function App() {
         data.skippedFree && `free ${data.skippedFree} 个`,
         data.skipped && `未登录完成 ${data.skipped} 个`,
       ].filter(Boolean).join("、");
-      pushToast(`已开始测试 ${data.started} 个账号的智商${skipped ? `（跳过 ${skipped}）` : ""}`);
+      pushToast(`已开始测试 ${data.started} 个账号的智商${skipped ? `（跳过 ${skipped}）` : ""}，令牌失效的会重新登录后再测`);
       if (ids) setSelectedJobIds(new Set());
       setError("");
     } catch (requestError) {
@@ -2863,17 +2863,20 @@ function QualityBadge({ job }) {
     return <span className="quality-badge checking"><LoaderCircle className="spin" size={14} />测试中</span>;
   }
   const lastError = job.qualityError ? `最近一次没测出来：${job.qualityError}` : "";
-  if (job.quality === "untested") {
-    return lastError
-      ? <span className="quality-badge unknown" title={lastError}><Gauge size={14} />未测出</span>
-      : null;
-  }
+  // 限流时保留原来的满血或降智标签，另外标出限流。
+  const errorBadge = lastError && (job.quality === "untested" || job.qualityLimited)
+    ? <span className="quality-badge unknown" title={lastError}><Gauge size={14} />{job.qualityLimited ? "限流" : "未测出"}</span>
+    : null;
+  if (job.quality === "untested") return errorBadge;
   const isFull = job.quality === "full";
   const title = [`${job.qualityReason || ""}（${formatDateTime(job.qualityCheckedAt)}）`, lastError].filter(Boolean).join("\n");
   return (
-    <span className={`quality-badge ${isFull ? "full" : "degraded"}`} title={title}>
-      <Gauge size={16} />{isFull ? "满血" : "降智"}
-    </span>
+    <div className="quality-badges">
+      <span className={`quality-badge ${isFull ? "full" : "degraded"}`} title={title}>
+        <Gauge size={16} />{isFull ? "满血" : "降智"}
+      </span>
+      {errorBadge}
+    </div>
   );
 }
 

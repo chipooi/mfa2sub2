@@ -299,10 +299,16 @@ try {
   }
 
   if (args.email?.startsWith("quality-")) {
+    const isRelogin = await fileExists(args.sub2apiOut);
+    if (isRelogin && args.email.startsWith("quality-login-fails")) {
+      console.error("[error] HTTP 403: simulated login failure");
+      process.exitCode = 1;
+      return;
+    }
     const claims = Buffer.from(JSON.stringify({ email: args.email, exp: 1893553445 })).toString("base64url");
     await writeCompleted(args.sub2apiOut, args.email, "quality", {
       accessToken: `eyJhbGciOiJub25lIn0.${claims}.signature`,
-      planType: "self_serve_business_prolite",
+      planType: isRelogin && args.email.startsWith("quality-becomes-free") ? "free" : "self_serve_business_prolite",
     });
     return;
   }
