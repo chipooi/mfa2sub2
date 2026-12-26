@@ -245,7 +245,7 @@ try {
 
   const postMailSourceLines = [
     "post-body@example.com----eyJtYWlsYm94X2lkIjoiaWQtYSJ9",
-    "post-password@example.com----test-password----opaque-account-body",
+    "post-password@example.com-----test-password-----opaque-account-body",
     '{"mailbox_id":"id-c"}----post-unordered@example.com----test-password-c',
   ];
   const postMailBatchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
@@ -272,7 +272,7 @@ try {
   const postMailSourceExport = postMailSourceText.replace(/^\uFEFF/, "").trim().split("\n").sort();
   assert.deepEqual(postMailSourceExport, [
     "post-body@example.com----eyJtYWlsYm94X2lkIjoiaWQtYSJ9",
-    "post-password@example.com----test-password----opaque-account-body",
+    "post-password@example.com-----test-password-----opaque-account-body",
     'post-unordered@example.com----test-password-c----{"mailbox_id":"id-c"}',
   ].sort());
 
@@ -1720,11 +1720,60 @@ try {
     "dot-password@example.com----r7.UjRUWVVS----JBSWY3DPEHPK3PXP",
   ].sort());
 
+  // 密码开头或结尾带短横线，与 ---- 连在一起也要完整保留，导出后再导入结果不变
+  const hyphenTotp = "NB2W45DFOIZAQWER";
+  const hyphenPasswordLines = [
+    ["hyphen-lead@example.com", "-Aa^1Test"],
+    ["hyphen-lead-totp-mail@example.com", "-Aa^1Test", hyphenTotp, mailApiUrl],
+    ["hyphen-lead-two@example.com", "--Aa^1Test", hyphenTotp],
+    ["hyphen-lead-three@example.com", "---Aa^1Test", mailApiUrl],
+    ["hyphen-tail@example.com", "Aa^1Test-"],
+    ["hyphen-tail-totp@example.com", "Aa^1Test-", hyphenTotp],
+    ["hyphen-tail-two-mail@example.com", "Aa^1Test--", mailApiUrl],
+    ["hyphen-tail-three@example.com", "Aa^1Test---"],
+    ["hyphen-both@example.com", "-Aa---1-----Test-", hyphenTotp, mailApiUrl],
+    ["hyphen-base32@example.com", "-ABCDEFGHIJKLMNOP", hyphenTotp],
+  ];
+  const importAndExport = async (lines) => {
+    const response = await fetch(`${baseUrl}/api/jobs/batch`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: lines.join("\n") }),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 201, text);
+    const ids = JSON.parse(text).jobs.map((item) => item.id);
+    const exported = await fetch(`${baseUrl}/api/jobs/export-source`, { method: "POST", headers, body: JSON.stringify({ ids }) });
+    assert.equal(exported.status, 200);
+    return { ids, lines: (await exported.text()).replace(/^\uFEFF/, "").trim().split("\n").sort() };
+  };
+  const hyphenImport = await importAndExport(hyphenPasswordLines.map((fields) => fields.join("----")));
+  const expectedHyphenLines = hyphenPasswordLines.map(([email, password, ...rest]) => [
+    email,
+    password,
+    ...(rest.includes(mailApiUrl) ? [mailApiUrl] : []),
+    ...(rest.includes(hyphenTotp) ? [hyphenTotp] : []),
+  ].join("----")).sort();
+  assert.deepEqual(hyphenImport.lines, expectedHyphenLines);
+  await Promise.all(hyphenImport.ids.map((id) => waitForJob(headers, id, (value) => value.status === "completed")));
+  const hyphenReimport = await importAndExport(hyphenImport.lines);
+  assert.deepEqual(hyphenReimport.lines, expectedHyphenLines);
+  assert.deepEqual([...hyphenReimport.ids].sort(), [...hyphenImport.ids].sort());
+  await Promise.all(hyphenImport.ids.map((id) => waitForJob(headers, id, (value) => value.status === "completed")));
+  const deleteHyphenResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: hyphenImport.ids }),
+  });
+  assert.equal(deleteHyphenResponse.status, 200, await deleteHyphenResponse.text());
+
   const ambiguousBatchLines = [
     `two-emails@example.com----second@example.net----${mailApiUrl}`,
     `comma-url@example.com,${mailApiUrl}?a=1,b=2`,
     "odd-hyphen@example.com-----JBSWY3DPEHPK3PXP",
     `mixed-delimiter@example.com----password|${mailApiUrl}|JBSWY3DPEHPK3PXP`,
+    `hyphen-after-url@example.com----${mailApiUrl}-----password`,
+    "long-hyphen@example.com----password---------JBSWY3DPEHPK3PXP",
   ];
   for (const text of ambiguousBatchLines) {
     const response = await fetch(`${baseUrl}/api/jobs/batch`, {

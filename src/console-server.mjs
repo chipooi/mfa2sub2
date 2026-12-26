@@ -31,6 +31,7 @@ const DEFAULT_PORT = 4399;
 const MAX_ACTIVE_JOBS = 20;
 const DEFAULT_TLS_PROFILE = "chrome146";
 const MAX_BATCH_JOBS = 500;
+const PASSWORD_EDGE_HYPHEN_DELIMITER = "hyphen-4-password-edge";
 const SUB2API_SYNC_CONCURRENCY = 5;
 // 不超过这个数量时逐个搜索已有账号，超过时一次读取完整列表。
 const SUB2API_SEARCH_LOOKUP_MAX = 5;
@@ -5537,7 +5538,7 @@ function parsePostMailAccountLine(line, lineNumber, requestConfig) {
   if (!validateMailApiUrl(requestConfig.url)) {
     throw httpError(400, "POST 邮件接码模式需要先在控制台配置统一请求 URL");
   }
-  const fields = line.split("----").map((value) => value.trim());
+  const fields = splitPostMailAccountLine(line).map((value) => value.trim());
   if (fields.length < 2) {
     throw httpError(400, `第 ${lineNumber} 行格式错误，POST 邮件接码请使用 邮箱----编码请求体`);
   }
@@ -5629,18 +5630,22 @@ function parseSmartAccountLine(line, lineNumber) {
   const conflicting = candidates.find((candidate) => (
     candidate.recognizedCount === best.recognizedCount
     && accountParseSignature(candidate) !== accountParseSignature(best)
+    // email------pass can also be read as two --- separators around an empty field; ---- is the documented format.
+    && !(best.delimiter === PASSWORD_EDGE_HYPHEN_DELIMITER && ["hyphen-3", "hyphen-mixed"].includes(candidate.delimiter))
   ));
+  const suggestedDelimiter = /-{5,}/.test(line) ? "| 或 Tab" : "----";
   if (conflicting) {
-    throw httpError(400, `第 ${lineNumber} 行存在多种可能的字段分隔方式，请改用 ---- 明确分隔`);
+    throw httpError(400, `第 ${lineNumber} 行存在多种可能的字段分隔方式，请改用 ${suggestedDelimiter} 明确分隔`);
   }
   if (passwordContainsStructuredField(best.entry.password)) {
-    throw httpError(400, `第 ${lineNumber} 行似乎混用了多种分隔符，密码中又识别到 URL 或 2FA 密钥，请统一改用 ---- 分隔`);
+    throw httpError(400, `第 ${lineNumber} 行似乎混用了多种分隔符，密码中又识别到 URL 或 2FA 密钥，请统一改用 ${suggestedDelimiter} 分隔`);
   }
   return best.entry;
 }
 
 function accountDelimiterCandidates(line) {
   const candidates = [
+    { id: PASSWORD_EDGE_HYPHEN_DELIMITER, split: splitPasswordEdgeHyphenLine, priority: 115 },
     { id: "hyphen-4", split: (value) => splitHyphenDelimitedLine(value, 4), priority: 110 },
     { id: "hyphen-3", split: (value) => splitHyphenDelimitedLine(value, 3), priority: 105 },
     { id: "hyphen-mixed", split: (value) => splitMixedHyphenDelimitedLine(value), priority: 100 },
@@ -5733,6 +5738,11 @@ function parseAccountLineWithDelimiter(line, delimiter, lineNumber) {
     ? reconstructSegmentRange(split, passwordFields[0].index, passwordFields.at(-1).index).trim()
     : "";
   if (!password && !urls.length && !totp) return null;
+  if (delimiter.id === PASSWORD_EDGE_HYPHEN_DELIMITER) {
+    // email-----TOTP is more likely a mistyped separator than a password that looks like a 2FA key or a URL.
+    const bare = password.replace(/^-+|-+$/g, "");
+    if (validateMailApiUrl(bare) || (!totp && isTotpSecretCandidate(bare))) return null;
+  }
 
   const recognizedCount = 1 + urls.length + Number(Boolean(totp));
   const score = recognizedCount * 1_000
@@ -5751,6 +5761,56 @@ function parseAccountLineWithDelimiter(line, delimiter, lineNumber) {
       totpSecret: totp ? normalizeTotpSecret(totpValue, lineNumber) : "",
     },
   };
+}
+
+// A run of 5 to 7 hyphens is ---- plus hyphens that belong to the password next to it.
+// The other neighbour (email, 2FA key or URL) shows which end of the run is the separator.
+function splitPasswordEdgeHyphenLine(line) {
+  const runs = [...line.matchAll(/-{4,}/g)];
+  const matches = [];
+  let cursor = 0;
+  let adjusted = false;
+  runs.forEach((run, index) => {
+    const length = run[0].length;
+    if (length > 8) return;
+    const offsets = [];
+    if (length === 4) offsets.push(0);
+    else if (length === 8) offsets.push(0, 4);
+    else {
+      const left = line.slice(cursor, run.index).trim();
+      const right = line.slice(run.index + length, runs[index + 1]?.index ?? line.length).trim();
+      if (isEmail(left)) offsets.push(0);
+      else if (isStructuredAccountField(right)) offsets.push(length - 4);
+      else if (isStructuredAccountField(left)) offsets.push(0);
+      else return;
+      adjusted = true;
+    }
+    for (const offset of offsets) {
+      matches.push({ index: run.index + offset, value: "----" });
+      cursor = run.index + offset + 4;
+    }
+  });
+  // email----pass--- : the trailing hyphens are part of the password, not a --- separator.
+  if (matches.length && /[^-]---$/.test(line)) adjusted = true;
+  return splitWithSelectedMatches(line, adjusted ? matches : []);
+}
+
+function isStructuredAccountField(value) {
+  return isEmail(value) || validateMailApiUrl(value) || isTotpSecretCandidate(value);
+}
+
+function splitPostMailAccountLine(line) {
+  const matches = [];
+  let cursor = 0;
+  for (const run of line.matchAll(/-{4,}/g)) {
+    const length = run[0].length;
+    const extra = length > 4 && length < 8 && !isEmail(line.slice(cursor, run.index).trim()) ? length - 4 : 0;
+    for (let offset = extra; offset + 4 <= length; offset += 4) {
+      matches.push({ index: run.index + offset, value: "----" });
+      cursor = run.index + offset + 4;
+    }
+  }
+  return splitWithSelectedMatches(line, matches).segments;
 }
 
 function splitHyphenDelimitedLine(line, width) {
@@ -5885,7 +5945,7 @@ function isTotpSecretCandidate(value) {
 function passwordContainsStructuredField(password) {
   const text = String(password || "");
   if (!text) return false;
-  const patterns = [/-{3,4}/g, /\|+/g, /:{2,}/g, /[;；]+/g, /[,，]+/g, / {2,}/g];
+  const patterns = [/-{3,}/g, /\|+/g, /:{2,}/g, /[;；]+/g, /[,，]+/g, / {2,}/g];
   return patterns.some((pattern) => {
     const split = splitPreservingDelimiters(text, pattern);
     return split.separators.length > 0 && split.segments.some((segment) => (
