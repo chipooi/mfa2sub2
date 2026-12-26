@@ -892,6 +892,13 @@ function isAuthFailedFilterJob(job) {
     || Boolean(job.autoRepairBlocked);
 }
 
+function isHealthyAuthJob(job) {
+  return job.status === "completed"
+    && job.autoUploadStatus === "uploaded"
+    && !isFreePlanType(job.planType)
+    && !job.autoRepairBlocked;
+}
+
 function isDeletableFailedAuthJob(job) {
   if (isActive(job.status)) return false;
   return ["failed", "canceled", "reauth_required"].includes(job.status) || Boolean(job.autoRepairBlocked);
@@ -899,13 +906,14 @@ function isDeletableFailedAuthJob(job) {
 
 function normalizeAuthStatusFilter(value) {
   const raw = String(value || "all").trim().toLowerCase();
-  return ["all", "running", "attention", "completed", "failed"].includes(raw) ? raw : "all";
+  return ["all", "running", "attention", "completed", "healthy", "failed"].includes(raw) ? raw : "all";
 }
 
 function matchesAuthStatusFilter(job, statusFilter) {
   if (statusFilter === "running") return isAuthRunningStatus(job.status);
   if (statusFilter === "attention") return isAuthAttentionStatus(job.status);
   if (statusFilter === "completed") return job.status === "completed";
+  if (statusFilter === "healthy") return isHealthyAuthJob(job);
   if (statusFilter === "failed") return isAuthFailedFilterJob(job);
   return true;
 }
@@ -932,6 +940,7 @@ async function sendJobsPage(res, requestedPage, options = {}) {
     running: baseJobs.filter((job) => isAuthRunningStatus(job.status)).length,
     attention: baseJobs.filter((job) => isAuthAttentionStatus(job.status)).length,
     completed: baseJobs.filter((job) => job.status === "completed").length,
+    healthy: baseJobs.filter(isHealthyAuthJob).length,
     failed: baseJobs.filter(isAuthFailedFilterJob).length,
     deletableFailed: baseJobs.filter(isDeletableFailedAuthJob).length,
   };

@@ -2256,6 +2256,24 @@ try {
   assert.equal(failedEmailSet.has("proxy-connection-always@example.com"), true);
   assert.equal(failedEmailSet.has("monitor-banned@example.com"), true);
 
+  // “正常运行”只包含已完成、已上传到 Sub2API、不是 free 且未被永久跳过的账号，计数跨页统计
+  const listAuthJobs = async (statusFilter) => {
+    const items = [];
+    for (let page = 1, totalPages = 1; page <= totalPages; page += 1) {
+      const data = await (await fetch(`${baseUrl}/api/jobs?page=${page}&statusFilter=${statusFilter}`, { headers })).json();
+      assert.equal(data.filter.statusFilter, statusFilter);
+      assert.equal(data.pagination.total, data.filterCounts[statusFilter]);
+      totalPages = data.pagination.totalPages;
+      items.push(...data.jobs);
+    }
+    return items;
+  };
+  const expectedHealthyIds = (await listAuthJobs("all"))
+    .filter((item) => item.status === "completed" && item.autoUploadStatus === "uploaded")
+    .map((item) => item.id);
+  assert.ok(expectedHealthyIds.length >= 1);
+  assert.deepEqual((await listAuthJobs("healthy")).map((item) => item.id), expectedHealthyIds);
+
   const authDeleteFailedRes = await fetch(`${baseUrl}/api/jobs/delete-failed`, {
     method: "POST",
     headers,

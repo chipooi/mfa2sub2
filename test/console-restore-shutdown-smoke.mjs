@@ -24,6 +24,16 @@ const staleFreeDir = path.join(outputRoot, staleFreeId);
 const staleFreeEmail = "always-free@example.com";
 const interruptedUploadId = "66666666-6666-4666-8666-666666666666";
 const interruptedUploadEmail = "restore-upload@example.com";
+// “正常运行”筛选：只有第一个账号同时满足已完成、已上传、不是 free、未被永久跳过
+const healthyEmail = "healthy-paid@example.com";
+const healthyFilterJobs = [
+  { email: healthyEmail, auto_upload_status: "uploaded", plan_type: "self_serve_business_prolite" },
+  { email: "healthy-free@example.com", auto_upload_status: "uploaded", plan_type: "free" },
+  { email: "healthy-not-uploaded@example.com", auto_upload_status: "idle", plan_type: "business" },
+  { email: "healthy-upload-failed@example.com", auto_upload_status: "failed", plan_type: "business" },
+  { email: "healthy-blocked@example.com", auto_upload_status: "uploaded", plan_type: "business", auto_repair_blocked: true },
+  { email: "healthy-relogin-failed@example.com", auto_upload_status: "uploaded", plan_type: "business", status: "failed" },
+];
 const sixHoursAgoIso = new Date(Date.now() - 6 * 60 * 60_000).toISOString();
 const restoredOperationAt = "2026-08-12T08:30:00.000Z";
 const port = await findAvailablePort();
@@ -135,6 +145,27 @@ await fs.writeFile(path.join(interruptedUploadDir, "job-meta.json"), `${JSON.str
   created_at: new Date().toISOString(),
   updated_at: new Date().toISOString(),
 }, null, 2)}\n`);
+for (const [index, { email, ...meta }] of healthyFilterJobs.entries()) {
+  const dir = path.join(outputRoot, `77777777-7777-4777-8777-${String(index + 1).padStart(12, "0")}`);
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, "sub2api-import-oauth.json"), `${JSON.stringify({
+    type: "sub2api-data",
+    version: 1,
+    accounts: [{ name: `oauth---${email}`, credentials: { email, plan_type: meta.plan_type }, extra: { email } }],
+  }, null, 2)}\n`);
+  await fs.writeFile(path.join(dir, "job-meta.json"), `${JSON.stringify({
+    version: 1,
+    email,
+    status: "completed",
+    prompt: "授权完成",
+    result_saved: true,
+    attempt: 1,
+    created_at: sixHoursAgoIso,
+    completed_at: sixHoursAgoIso,
+    updated_at: sixHoursAgoIso,
+    ...meta,
+  }, null, 2)}\n`);
+}
 const interruptedTotpDir = path.join(outputRoot, interruptedTotpId);
 await fs.mkdir(interruptedTotpDir, { recursive: true });
 await fs.writeFile(path.join(interruptedTotpDir, "login-checkpoint.json"), `${JSON.stringify({
@@ -193,6 +224,12 @@ try {
   const bootstrap = await waitForJson(`${baseUrl}/api/bootstrap`);
   const headers = { "content-type": "application/json", "x-console-token": bootstrap.token };
   const page = await fetch(`${baseUrl}/api/jobs`, { headers }).then((response) => response.json());
+  const healthyPage = await fetch(`${baseUrl}/api/jobs?statusFilter=healthy`, { headers }).then((response) => response.json());
+  assert.equal(healthyPage.filter.statusFilter, "healthy");
+  assert.deepEqual(healthyPage.jobs.map((job) => job.email), [healthyEmail]);
+  assert.deepEqual(healthyPage.selection.map((job) => job.email), [healthyEmail]);
+  assert.deepEqual([healthyPage.filterCounts.healthy, healthyPage.pagination.total], [1, 1]);
+  assert.equal(page.filterCounts.healthy, 1, "未筛选时也应返回正常运行的数量");
   const restored = page.jobs.find((job) => job.id === restoredId);
   assert.equal(restored.status, "failed");
   assert.equal(restored.canDownload, true);

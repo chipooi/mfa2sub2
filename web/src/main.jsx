@@ -477,6 +477,7 @@ function App() {
         running: serverAuthFilterCounts.running ?? 0,
         attention: serverAuthFilterCounts.attention ?? 0,
         completed: serverAuthFilterCounts.completed ?? 0,
+        healthy: serverAuthFilterCounts.healthy ?? 0,
         failed: serverAuthFilterCounts.failed ?? 0,
         deletableFailed: serverAuthFilterCounts.deletableFailed ?? serverAuthFilterCounts.failed ?? 0,
       };
@@ -486,6 +487,7 @@ function App() {
       running: jobs.filter((job) => isRunningStatus(job.status)).length,
       attention: jobs.filter((job) => isAttentionStatus(job.status)).length,
       completed: jobs.filter((job) => job.status === "completed").length,
+      healthy: jobs.filter(isHealthyJob).length,
       failed: jobs.filter((job) => (
         ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)
         || job.autoUploadStatus === "failed"
@@ -507,6 +509,7 @@ function App() {
       if (effectiveAuthFilter === "running") return isRunningStatus(job.status);
       if (effectiveAuthFilter === "attention") return isAttentionStatus(job.status);
       if (effectiveAuthFilter === "completed") return job.status === "completed";
+      if (effectiveAuthFilter === "healthy") return isHealthyJob(job);
       if (effectiveAuthFilter === "failed") {
         return ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)
           || job.autoUploadStatus === "failed"
@@ -1514,14 +1517,16 @@ function App() {
                   ["running", "进行中", authSummary.running],
                   ["attention", "待输入", authSummary.attention],
                   ["completed", "已完成", authSummary.completed],
+                  ["healthy", "正常运行", authSummary.healthy, "已完成、已上传到 Sub2API 且不是 free 的账号"],
                   ["failed", "失败", authSummary.failed],
-                ].map(([key, label, count]) => (
+                ].map(([key, label, count, title]) => (
                   <button
                     key={key}
                     type="button"
                     role="tab"
                     aria-selected={authFilter === key}
                     className={`${authFilter === key ? "active" : ""} ${key === "attention" && count > 0 ? "has-attention" : ""} ${key === "failed" && count > 0 ? "has-danger" : ""}`}
+                    title={title}
                     onClick={() => setAuthFilter(key)}
                   >
                     {label}
@@ -2807,6 +2812,13 @@ function isRunningStatus(status) {
 
 function isAttentionStatus(status) {
   return ["password", "mfa_otp", "email_otp", "phone", "phone_otp", "totp_setup_otp"].includes(status);
+}
+
+function isHealthyJob(job) {
+  return job.status === "completed"
+    && job.autoUploadStatus === "uploaded"
+    && String(job.planType || "").trim().toLowerCase() !== "free"
+    && !job.autoRepairBlocked;
 }
 
 function isPasswordConfigured(job) {
