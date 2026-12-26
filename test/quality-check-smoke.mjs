@@ -13,13 +13,21 @@ const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-quality-"));
 const SAFETY = { "x-codex-safety-buffering-enabled": "true" };
 
 // 模拟 Codex 接口：按邮箱取预设行为，每个邮箱的请求都记录下来。
+// 它同时充当 HTTP 代理，用代理用户名区分不同的代理。
 const upstreamReplies = new Map();
 const upstreamRequests = [];
+const activeByProxy = new Map();
+let maxPerProxy = 0;
+let maxProxies = 0;
 const upstream = await listen(async (req, res) => {
   const body = JSON.parse(await readBody(req));
   const claims = JSON.parse(Buffer.from(req.headers.authorization.split(".")[1], "base64url").toString("utf8"));
   const wav = Buffer.from(body.input[0].content[0].audio_url.replace("data:audio/wav;base64,", ""), "base64");
-  assert.equal(req.url, "/backend-api/codex/responses");
+  assert.equal(req.url, `${upstream.url}/backend-api/codex/responses`, "请求必须经过账号的代理");
+  const proxy = req.headers["proxy-authorization"];
+  activeByProxy.set(proxy, (activeByProxy.get(proxy) || 0) + 1);
+  maxPerProxy = Math.max(maxPerProxy, activeByProxy.get(proxy));
+  maxProxies = Math.max(maxProxies, activeByProxy.size);
   assert.equal(wav.toString("latin1", 0, 4) + wav.toString("latin1", 8, 12), "RIFFWAVE");
   assert.equal(wav.readUInt32LE(40), wav.length - 44, "音频长度应与文件头一致");
   const kind = wav.length > 1_000 ? "beep" : "silent";
@@ -28,6 +36,9 @@ const upstream = await listen(async (req, res) => {
     kind,
     count: upstreamRequests.filter((item) => item.email === claims.email).length,
   });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  if (activeByProxy.get(proxy) === 1) activeByProxy.delete(proxy);
+  else activeByProxy.set(proxy, activeByProxy.get(proxy) - 1);
   res.writeHead(reply.status || 200, { "content-type": "text/event-stream", ...reply.headers });
   res.end(reply.body);
 });
@@ -40,6 +51,7 @@ const errorBody = (error) => JSON.stringify({ error });
 const full = () => ({ headers: SAFETY, body: streamReply("ok") });
 const degraded = ({ kind }) => ({ body: streamReply(kind === "beep" ? "NO_AUDIO" : "I can't hear any audio.") });
 const requestsFor = (email) => upstreamRequests.filter((item) => item.email === email);
+const proxyFor = (name) => upstream.url.replace("http://", `http://${name}:pass@`);
 const tokenFor = (email) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ email })).toString("base64url")}.signature`;
 
 // 1. 判定规则
@@ -65,7 +77,7 @@ const cases = [
 await Promise.all(cases.map(async ([name, reply, status, requestCount, reason], index) => {
   const email = `case-${index}@example.com`;
   upstreamReplies.set(email, reply);
-  const result = await checker.check({ accessToken: tokenFor(email), accountId: `account-${index}` });
+  const result = await checker.check({ accessToken: tokenFor(email), accountId: `account-${index}`, proxyUrl: proxyFor(`proxy-${index}`) });
   assert.equal(result.status, status, `${name}：${result.reason}`);
   if (reason) assert.match(result.reason, reason, name);
   assert.equal(requestsFor(email).length, requestCount, `${name}：请求次数`);
@@ -75,7 +87,20 @@ const deadProxy = await checker.check({ accessToken: tokenFor("case-0@example.co
 assert.deepEqual(deadProxy, { status: null, reason: "代理连接失败，已重试 3 次" }, "代理故障不能算降智，也不能改用本机网络");
 assert.equal(requestsFor("case-0@example.com").length, 1);
 assert.equal((await checker.check({ accessToken: "not-a-token" })).status, null);
-assert.match((await createQualityChecker({ curlCommand: "tosub2-missing-curl" }).check({ accessToken: tokenFor("x") })).reason, /curl/);
+assert.match((await checker.check({ accessToken: tokenFor("case-0@example.com") })).reason, /没有配置代理/);
+assert.equal(requestsFor("case-0@example.com").length, 1, "没有代理时不能用本机网络测试");
+assert.match((await createQualityChecker({ curlCommand: "tosub2-missing-curl" }).check({ accessToken: tokenFor("x"), proxyUrl: proxyFor("x") })).reason, /curl/);
+
+// 同一个代理一次只测一个账号，不同代理同时测
+maxPerProxy = 0;
+maxProxies = 0;
+const sharedResults = await Promise.all(Array.from({ length: 12 }, (_, index) => {
+  const email = `shared-${index}@example.com`;
+  upstreamReplies.set(email, full);
+  return checker.check({ accessToken: tokenFor(email), proxyUrl: proxyFor(`shared-${index % 3}`) });
+}));
+assert.ok(sharedResults.every(({ status }) => status === "full"));
+assert.deepEqual([maxPerProxy, maxProxies], [1, 3]);
 
 // 2. 控制台：登录后自动测试、降智不自动上传、一键测试、筛选、巡检
 const created = [];
@@ -156,6 +181,7 @@ try {
 
   await api("/api/jobs/batch", {
     text: [FULL, DEGRADED, UNKNOWN].map((email) => `${email}----saved-test-password`).join("\n"),
+    proxyUrl: proxyFor("console"),
     autoUploadSub2Api: true,
     sub2apiConfig,
   });

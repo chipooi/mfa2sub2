@@ -47,24 +47,32 @@ export function createQualityChecker({
   const endpoint = `${String(baseUrl).replace(/\/$/, "")}/backend-api/codex/responses`;
   const shutdown = new AbortController();
   const waiting = [];
-  let running = 0;
+  const busyProxies = new Set();
 
+  // 同一个代理一次只测一个账号，避免同 IP 批量请求。
   // urgent 用于刚登录完、等着上传的账号，排在一键测试的队伍前面。
-  function acquireSlot(urgent) {
-    if (running < CONCURRENCY) {
-      running += 1;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      if (urgent) waiting.unshift(resolve);
-      else waiting.push(resolve);
+  function acquireProxy(proxyUrl, urgent) {
+    return new Promise((start) => {
+      const item = { proxyUrl, start };
+      if (urgent) waiting.unshift(item);
+      else waiting.push(item);
+      startWaiting();
     });
   }
 
-  function releaseSlot() {
-    const next = waiting.shift();
-    if (next) next();
-    else running -= 1;
+  function releaseProxy(proxyUrl) {
+    busyProxies.delete(proxyUrl);
+    startWaiting();
+  }
+
+  function startWaiting() {
+    while (busyProxies.size < CONCURRENCY) {
+      const index = waiting.findIndex((item) => !busyProxies.has(item.proxyUrl));
+      if (index < 0) return;
+      const [item] = waiting.splice(index, 1);
+      busyProxies.add(item.proxyUrl);
+      item.start();
+    }
   }
 
   async function probe(account, { instructions, audio }, judge) {
@@ -92,8 +100,9 @@ export function createQualityChecker({
   return {
     async check({ accessToken, accountId = "", proxyUrl = "" }, { urgent = false } = {}) {
       if (!isTestableAccessToken(accessToken)) return { status: null, reason: "导入文件里没有可用的访问令牌" };
+      if (!proxyUrl) return { status: null, reason: "账号没有配置代理，不会用本机网络测试" };
       const account = { accessToken, accountId, proxyUrl };
-      await acquireSlot(urgent);
+      await acquireProxy(proxyUrl, urgent);
       try {
         const first = await probe(account, SILENT_PROBE, judgeSilentProbe);
         if (first.status !== "degraded") return first;
@@ -101,7 +110,7 @@ export function createQualityChecker({
         const second = await probe(account, BEEP_PROBE, judgeBeepProbe);
         return second.status ? second : first;
       } finally {
-        releaseSlot();
+        releaseProxy(proxyUrl);
       }
     },
     close() {
@@ -124,7 +133,7 @@ function judgeBeepProbe(response, model) {
   if (response.headers[SAFETY_HEADER] === "true" && !saidNoAudio) {
     return { status: "full", reason: "复验时音频已被正常处理" };
   }
-  return { status: "degraded", reason: saidNoAudio ? "音频被忽略，模型表示没有收到音频" : "两次测试音频都被忽略" };
+  return { status: "degraded", reason: saidNoAudio ? "音频被忽略，模型表示没有收到音频" : "两次测试都没有音频处理标记" };
 }
 
 // 请求没有正常完成时说明原因，不能把限流、令牌失效或网络错误算成降智。
@@ -156,8 +165,9 @@ function judgeFailure({ status, body, completed, failure }, model) {
 function requestWithCurl(curlCommand, endpoint, { accessToken, accountId, proxyUrl }, payload, signal) {
   const config = [
     ["url", endpoint],
-    // noproxy 置空，避免系统的 NO_PROXY 让请求绕过账号代理、暴露本机 IP。
-    ...(proxyUrl ? [["proxy", proxyUrl], ["noproxy", ""]] : []),
+    ["proxy", proxyUrl],
+    // 置空，避免系统的 NO_PROXY 让请求绕过账号代理、暴露本机 IP。
+    ["noproxy", ""],
     ["header", `Authorization: Bearer ${accessToken}`],
     ...(accountId ? [["header", `ChatGPT-Account-Id: ${accountId}`]] : []),
     ["header", "Content-Type: application/json"],
@@ -186,16 +196,16 @@ function requestWithCurl(curlCommand, endpoint, { accessToken, accountId, proxyU
     });
     child.on("close", (code) => {
       const response = code === 0 ? parseHttpResponse(Buffer.concat(chunks).toString("utf8")) : null;
-      resolve(response || { networkError: describeCurlFailure(code, Boolean(proxyUrl)) });
+      resolve(response || { networkError: describeCurlFailure(code) });
     });
     child.stdin.on("error", () => {});
     child.stdin.end(config);
   });
 }
 
-function describeCurlFailure(code, hasProxy) {
+function describeCurlFailure(code) {
   if (code === 28) return "请求超时";
-  if ([5, 97].includes(code) || (code === 7 && hasProxy)) return "代理连接失败";
+  if ([5, 7, 97].includes(code)) return "代理连接失败";
   return `网络请求失败（curl ${code ?? "已中断"}）`;
 }
 
