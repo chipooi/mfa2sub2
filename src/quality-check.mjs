@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // 智商测试：给 Codex 接口发一段音频，看上游是否真的处理了它。
@@ -10,7 +11,8 @@ const SAFETY_HEADER = "x-codex-safety-buffering-enabled";
 const CONCURRENCY = 20;
 const REQUEST_TIMEOUT_SECONDS = 30;
 const CONNECT_TIMEOUT_SECONDS = 10;
-const MAX_ATTEMPTS = 3;
+// 没测出来时最多再试几次；每次等待时间翻倍。
+const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 1_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const ACCESS_TOKEN_PATTERN = /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/;
@@ -18,14 +20,18 @@ const ACCESS_TOKEN_PATTERN = /^eyJ[\w-]*\.[\w-]+\.[\w-]+$/;
 // 5 毫秒静音：满血账号会因音频太短直接返回，不消耗额度。
 const SILENT_PROBE = {
   instructions: "Listen to this audio clip.",
-  audio: wavBase64(0.005, () => 0),
+  audio: readAudio("silence-5ms.wav"),
 };
 // 0.6 秒 880Hz 蜂鸣：只在静音探测判为降智时用来复验。
 const BEEP_PROBE = {
   instructions: "If you hear an audio tone in this message, reply with the single word BEEP. "
     + "If no audio was provided, reply with NO_AUDIO.",
-  audio: wavBase64(0.6, (seconds) => Math.trunc(14_000 * Math.sin(2 * Math.PI * 880 * seconds))),
+  audio: readAudio("beep-880hz.wav"),
 };
+
+function readAudio(name) {
+  return readFileSync(new URL(`./audio/${name}`, import.meta.url)).toString("base64");
+}
 
 export function isTestableAccessToken(token) {
   return ACCESS_TOKEN_PATTERN.test(String(token || ""));
@@ -63,8 +69,8 @@ export function createQualityChecker({
 
   async function probe(account, { instructions, audio }, judge) {
     let result;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-      if (attempt > 1) await sleep(retryDelayMs, undefined, { signal: shutdown.signal }).catch(() => {});
+    for (let retry = 0; retry <= MAX_RETRIES; retry += 1) {
+      if (retry) await sleep(retryDelayMs * 2 ** (retry - 1), undefined, { signal: shutdown.signal }).catch(() => {});
       if (shutdown.signal.aborted) return { status: null, reason: "服务正在关闭" };
       const response = await requestWithCurl(curlCommand, endpoint, account, {
         model,
@@ -76,10 +82,11 @@ export function createQualityChecker({
         stream: true,
         store: false,
       }, shutdown.signal);
-      result = response.error ? { status: null, ...response.error } : judge(response, model);
-      if (!result.retryable) break;
+      if (response.fatal) return { status: null, reason: response.fatal };
+      result = response.networkError ? { status: null, reason: response.networkError } : judge(response, model);
+      if (result.status) return result;
     }
-    return { status: result.status, reason: result.reason };
+    return { status: null, reason: `${result.reason}，已重试 ${MAX_RETRIES} 次` };
   }
 
   return {
@@ -137,10 +144,10 @@ function judgeFailure({ status, body, completed, failure }, model) {
     return { status: null, reason: `账号没有 ${model} 的使用权限` };
   }
   if (status !== 200) {
-    return { status: null, retryable: status === 403 || status >= 500, reason: `接口返回 HTTP ${status}${failure ? `：${failure}` : ""}` };
+    return { status: null, reason: `接口返回 HTTP ${status}${failure ? `：${failure}` : ""}` };
   }
   if (failure || !completed) {
-    return { status: null, retryable: true, reason: failure ? `接口返回错误：${failure}` : "接口没有返回完整结果" };
+    return { status: null, reason: failure ? `接口返回错误：${failure}` : "接口没有返回完整结果" };
   }
   return null;
 }
@@ -174,12 +181,12 @@ function requestWithCurl(curlCommand, endpoint, { accessToken, accountId, proxyU
       else chunks.push(chunk);
     });
     child.on("error", (error) => {
-      if (error.name === "AbortError") resolve({ error: { reason: "服务正在关闭" } });
-      else resolve({ error: { reason: error.code === "ENOENT" ? "没有找到系统自带的 curl 命令" : `无法运行 curl：${error.code || error.message}` } });
+      if (error.name === "AbortError") resolve({ fatal: "服务正在关闭" });
+      else resolve({ fatal: error.code === "ENOENT" ? "没有找到系统自带的 curl 命令" : `无法运行 curl：${error.code || error.message}` });
     });
     child.on("close", (code) => {
       const response = code === 0 ? parseHttpResponse(Buffer.concat(chunks).toString("utf8")) : null;
-      resolve(response || { error: { retryable: true, reason: describeCurlFailure(code, Boolean(proxyUrl)) } });
+      resolve(response || { networkError: describeCurlFailure(code, Boolean(proxyUrl)) });
     });
     child.stdin.on("error", () => {});
     child.stdin.end(config);
@@ -229,24 +236,4 @@ function parseJson(text) {
   } catch {
     return null;
   }
-}
-
-function wavBase64(seconds, sampleAt) {
-  const sampleRate = 16_000;
-  const samples = Math.round(sampleRate * seconds);
-  const wav = Buffer.alloc(44 + samples * 2);
-  wav.write("RIFF", 0);
-  wav.writeUInt32LE(36 + samples * 2, 4);
-  wav.write("WAVEfmt ", 8);
-  wav.writeUInt32LE(16, 16);
-  wav.writeUInt16LE(1, 20);
-  wav.writeUInt16LE(1, 22);
-  wav.writeUInt32LE(sampleRate, 24);
-  wav.writeUInt32LE(sampleRate * 2, 28);
-  wav.writeUInt16LE(2, 32);
-  wav.writeUInt16LE(16, 34);
-  wav.write("data", 36);
-  wav.writeUInt32LE(samples * 2, 40);
-  for (let index = 0; index < samples; index += 1) wav.writeInt16LE(sampleAt(index / sampleRate), 44 + index * 2);
-  return wav.toString("base64");
 }

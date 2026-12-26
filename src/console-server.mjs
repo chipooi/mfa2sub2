@@ -142,7 +142,10 @@ const sub2ApiAutoUploadPromises = new Set();
 const sub2ApiRateLimitedUntil = new Map();
 let sub2ApiSyncQueue = Promise.resolve();
 let autoUploadTimer = null;
-const qualityChecker = createQualityChecker({ baseUrl: process.env.CHATGPT_BASE || undefined });
+const qualityChecker = createQualityChecker({
+  baseUrl: process.env.CHATGPT_BASE || undefined,
+  retryDelayMs: readDurationEnv("QUALITY_CHECK_RETRY_DELAY_MS", 1_000, 1),
+});
 const directTlsProfileProbe = new DirectTlsProfileProbe({
   explicitProfile: process.env.TOSUB2_TLS_PROFILE,
   validationUrl: `${String(process.env.CHATGPT_BASE || "https://chatgpt.com").replace(/\/$/, "")}/`,

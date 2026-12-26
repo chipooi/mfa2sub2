@@ -49,17 +49,18 @@ const cases = [
   ["提示音频太短", () => ({ status: 400, body: errorBody({ code: "audio_too_short" }) }), "full", 1],
   ["两次都忽略音频", degraded, "degraded", 2],
   ["复验时恢复正常", ({ kind }) => (kind === "beep" ? { headers: SAFETY, body: streamReply("BEEP") } : degraded({ kind })), "full", 2],
-  ["复验失败时保留第一次结果", ({ kind }) => (kind === "beep" ? { status: 429, body: errorBody({ code: "usage_limit_reached" }) } : degraded({ kind })), "degraded", 2],
+  ["复验失败时保留第一次结果", ({ kind }) => (kind === "beep" ? { status: 429, body: errorBody({ code: "usage_limit_reached" }) } : degraded({ kind })), "degraded", 5],
   ["不支持音频", () => ({ status: 400, body: errorBody({ message: "Audio input is not supported" }) }), "degraded", 2],
-  ["令牌失效", () => ({ status: 401, body: errorBody({ code: "token_expired" }) }), null, 1, /重新登录后再测/],
-  ["限流", () => ({ status: 429, body: errorBody({ code: "usage_limit_reached" }) }), null, 1, /限流/],
-  ["工作区停用", () => ({ status: 403, body: errorBody({ code: "workspace_deactivated" }) }), null, 1, /停用/],
-  ["没有模型权限", () => ({ status: 400, body: errorBody({ code: "model_not_found" }) }), null, 1, /gpt-6\.3-astra/],
-  ["一直报 502", () => ({ status: 502, body: "<html>bad gateway</html>" }), null, 3, /HTTP 502/],
-  ["网页拦截", () => ({ status: 403, body: "<html>blocked</html>" }), null, 3, /HTTP 403/],
-  ["流中途报错", () => ({ body: `data: ${JSON.stringify({ type: "response.created" })}\n\ndata: ${JSON.stringify({ type: "response.failed", response: { error: { message: "overloaded" } } })}\n\n` }), null, 3, /overloaded/],
-  ["流被截断", () => ({ body: `data: ${JSON.stringify({ type: "response.created" })}\n\n` }), null, 3, /完整结果/],
-  ["第二次请求成功", ({ count }) => (count === 1 ? { status: 500, body: "" } : full()), "full", 2],
+  ["令牌失效", () => ({ status: 401, body: errorBody({ code: "token_expired" }) }), null, 4, /重新登录后再测/],
+  ["限流", () => ({ status: 429, body: errorBody({ code: "usage_limit_reached" }) }), null, 4, /限流/],
+  ["工作区停用", () => ({ status: 403, body: errorBody({ code: "workspace_deactivated" }) }), null, 4, /停用/],
+  ["没有模型权限", () => ({ status: 400, body: errorBody({ code: "model_not_found" }) }), null, 4, /gpt-6\.3-astra/],
+  ["一直报 502", () => ({ status: 502, body: "<html>bad gateway</html>" }), null, 4, /HTTP 502/],
+  ["网页拦截", () => ({ status: 403, body: "<html>blocked</html>" }), null, 4, /HTTP 403/],
+  ["流中途报错", () => ({ body: `data: ${JSON.stringify({ type: "response.created" })}\n\ndata: ${JSON.stringify({ type: "response.failed", response: { error: { message: "overloaded" } } })}\n\n` }), null, 4, /overloaded/],
+  ["流被截断", () => ({ body: `data: ${JSON.stringify({ type: "response.created" })}\n\n` }), null, 4, /完整结果/],
+  ["重试一次后成功", ({ count }) => (count === 1 ? { status: 500, body: "" } : full()), "full", 2],
+  ["第 3 次重试成功", ({ count }) => (count <= 3 ? { status: 429, body: errorBody({ code: "rate_limit_exceeded" }) } : full()), "full", 4],
 ];
 await Promise.all(cases.map(async ([name, reply, status, requestCount, reason], index) => {
   const email = `case-${index}@example.com`;
@@ -71,7 +72,7 @@ await Promise.all(cases.map(async ([name, reply, status, requestCount, reason], 
   assert.deepEqual([requestsFor(email)[0].model, requestsFor(email)[0].accountId], ["gpt-6.3-astra", `account-${index}`]);
 }));
 const deadProxy = await checker.check({ accessToken: tokenFor("case-0@example.com"), proxyUrl: "socks5h://user:secret-proxy-pass@127.0.0.1:1" });
-assert.deepEqual(deadProxy, { status: null, reason: "代理连接失败" }, "代理故障不能算降智，也不能改用本机网络");
+assert.deepEqual(deadProxy, { status: null, reason: "代理连接失败，已重试 3 次" }, "代理故障不能算降智，也不能改用本机网络");
 assert.equal(requestsFor("case-0@example.com").length, 1);
 assert.equal((await checker.check({ accessToken: "not-a-token" })).status, null);
 assert.match((await createQualityChecker({ curlCommand: "tosub2-missing-curl" }).check({ accessToken: tokenFor("x") })).reason, /curl/);
@@ -134,6 +135,7 @@ const child = spawn(process.execPath, [
     SUB2API_AUTO_REPAIR_COOLDOWN_MS: "0",
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "test-mac-credentials"),
     TOSUB2_TLS_PROFILE: "chrome142",
+    QUALITY_CHECK_RETRY_DELAY_MS: "1",
   },
   stdio: ["ignore", "pipe", "pipe"],
   windowsHide: true,
